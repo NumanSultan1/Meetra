@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:ui';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -9,17 +8,14 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:intl/intl.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
-import 'package:firebase_auth/firebase_auth.dart';
 import 'package:study_finder_shared/study_finder_shared.dart';
-import 'package:url_launcher/url_launcher.dart';
 import 'package:record/record.dart';
 import 'package:audioplayers/audioplayers.dart';
 import 'package:path_provider/path_provider.dart';
-import 'package:open_filex/open_filex.dart';
-import 'package:http/http.dart' as http;
 import '../core/providers.dart';
 import '../core/theme.dart';
 import '../core/cloudinary_service.dart';
+import '../core/file_actions.dart';
 import 'call_screen.dart';
 
 class ChatScreen extends ConsumerStatefulWidget {
@@ -61,11 +57,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   bool _showEmojiPicker = false;
 
   // Chat room ID: for DM = sorted userIds, for group = groupId
-  late String _chatRoomId;
-  late String _currentUserId;
+  String _chatRoomId = '';
+  String _currentUserId = '';
 
   // Stable stream of messages and scroll tracker to prevent layout jumping
-  late final Stream<List<MessageModel>> _messagesStream;
+  Stream<List<MessageModel>> _messagesStream = const Stream.empty();
   String? _lastMessageId;
   StreamSubscription<List<MessageModel>>? _messagesSub;
 
@@ -73,10 +69,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   void initState() {
     super.initState();
     _audioRecorder = AudioRecorder();
-    _currentUserId = ref.read(currentUserProvider)?.id ?? '';
-    if (_currentUserId.isEmpty) {
-      _currentUserId = FirebaseAuth.instance.currentUser?.uid ?? '';
-    }
+    _currentUserId = ref.read(currentUserIdProvider);
 
     if (_currentUserId.isEmpty) {
       debugPrint('Error: _currentUserId is empty in ChatScreen. Cannot initialize chat room.');
@@ -91,26 +84,19 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       return;
     }
 
-    if (widget.isGroup) {
-      _chatRoomId = widget.receiverId;
-    } else {
-      final ids = [_currentUserId, widget.receiverId]..sort();
-      _chatRoomId = '${ids[0]}_${ids[1]}';
-    }
+    _chatRoomId = widget.isGroup ? widget.receiverId : directChatRoomId(_currentUserId, widget.receiverId);
 
     ChatScreen.activeChatRoomId = _chatRoomId;
     _resetUnreadCount();
 
     _messagesStream = ref.read(chatRepositoryProvider).getMessages(_chatRoomId);
 
-    _messagesSub = _messagesStream.listen((msgs) {
-      if (msgs.isNotEmpty) {
-        final lastMsg = msgs.last;
-        if (lastMsg.senderId != _currentUserId) {
-          _resetUnreadCount();
-        }
+    // Separate subscription (the StreamBuilder below has its own).
+    _messagesSub = ref.read(chatRepositoryProvider).getMessages(_chatRoomId).listen((msgs) {
+      if (msgs.isNotEmpty && msgs.last.senderId != _currentUserId) {
+        _resetUnreadCount();
       }
-    });
+    }, onError: (Object e) => debugPrint('Chat listener error: $e'));
 
     _messageController.addListener(() {
       final val = _messageController.text.trim().isEmpty;
@@ -129,13 +115,14 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     _recordingTimer?.cancel();
     _audioRecorder.dispose();
     _messagesSub?.cancel();
-    if (ChatScreen.activeChatRoomId == _chatRoomId) {
+    if (_chatRoomId.isNotEmpty && ChatScreen.activeChatRoomId == _chatRoomId) {
       ChatScreen.activeChatRoomId = null;
     }
     super.dispose();
   }
 
   Future<void> _resetUnreadCount() async {
+    if (_chatRoomId.isEmpty) return;
     try {
       await FirebaseFirestore.instance.collection('chats').doc(_chatRoomId).set(
         {'unread_$_currentUserId': 0},
@@ -169,9 +156,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         });
 
         _recordingTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
-          setState(() {
-            _recordingSeconds++;
-          });
+          if (!mounted) return;
+          setState(() => _recordingSeconds++);
         });
       } else {
         if (mounted) {
@@ -204,6 +190,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         }
       }
     } catch (_) {}
+    if (!mounted) return;
     setState(() {
       _isRecording = false;
       _recordingSeconds = 0;
@@ -265,7 +252,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         timestamp: DateTime.now(),
       );
       await ref.read(chatRepositoryProvider).sendMessage(message);
-      _messageController.clear();
+      if (text != null) _messageController.clear();
       _scrollToBottom();
     } catch (e) {
       if (mounted) {
@@ -332,10 +319,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       url = '$url#ext=$ext';
       await _sendMessage(fileUrl: url, fileType: 'IMAGE');
     } catch (e) {
-      if (mounted)
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text('Image upload failed: $e')));
+      if (mounted) showMeetraSnack(context, 'Image upload failed: $e', type: SnackType.error);
     } finally {
       if (mounted) setState(() => _isUploading = false);
     }
@@ -367,10 +351,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       }
       await _sendMessage(fileUrl: url, fileType: fileType);
     } catch (e) {
-      if (mounted)
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text('File upload failed: $e')));
+      if (mounted) showMeetraSnack(context, 'File upload failed: $e', type: SnackType.error);
     } finally {
       if (mounted) setState(() => _isUploading = false);
     }
@@ -506,9 +487,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       builder: (ctx) {
         return Container(
           height: MediaQuery.of(ctx).size.height * 0.7,
-          decoration: const BoxDecoration(
-            color: Colors.white,
-            borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+          decoration: BoxDecoration(
+            color: AppTheme.inkSoft.withValues(alpha: 0.98),
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
+            border: Border.all(color: Colors.white.withValues(alpha: 0.1)),
           ),
           child: Column(
             children: [
@@ -517,7 +499,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                 width: 40,
                 height: 5,
                 decoration: BoxDecoration(
-                  color: Colors.grey[300],
+                  color: Colors.white24,
                   borderRadius: BorderRadius.circular(10),
                 ),
               ),
@@ -529,12 +511,12 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
               Expanded(
                 child: FutureBuilder(
                   future: Future.wait([
-                    FirebaseFirestore.instance.collection('users').get(),
+                    FirebaseFirestore.instance.collection('users').limit(200).get(),
                     FirebaseFirestore.instance.collection('groups').where('members', arrayContains: _currentUserId).get(),
                   ]),
                   builder: (ctx, AsyncSnapshot<List<QuerySnapshot>> snapshot) {
                     if (snapshot.connectionState == ConnectionState.waiting) {
-                      return const Center(child: CircularProgressIndicator());
+                      return const MeetraLoadingView();
                     }
                     if (!snapshot.hasData) {
                       return const Center(child: Text('Error loading contacts'));
@@ -635,13 +617,13 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   }
 
   Future<void> _navigateToCallScreen(bool isVideo) async {
+    if (widget.isGroup || _currentUserId.isEmpty) return;
     try {
       final callRef = FirebaseFirestore.instance.collection('calls').doc();
       await callRef.set({
         'id': callRef.id,
         'callerId': _currentUserId,
-        'callerName':
-            ref.read(authRepositoryProvider).currentUser?.name ?? 'Student',
+        'callerName': ref.read(currentUserProvider)?.name ?? 'Student',
         'receiverId': widget.receiverId,
         'isVideo': isVideo,
         'status': 'ringing',
@@ -877,45 +859,38 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         child: Column(
           children: [
             // Upload progress
-            if (_isUploading)
-              const LinearProgressIndicator(color: AppTheme.primaryBlue),
+            AnimatedSwitcher(
+              duration: AppTheme.fast,
+              child: _isUploading
+                  ? const LinearProgressIndicator(key: ValueKey('uploading'), minHeight: 3)
+                  : const SizedBox(key: ValueKey('idle'), height: 3),
+            ),
 
             // Messages list
             Expanded(
               child: StreamBuilder<List<MessageModel>>(
                 stream: _messagesStream,
                 builder: (context, snapshot) {
-                  if (snapshot.connectionState == ConnectionState.waiting) {
-                    return const Center(child: CircularProgressIndicator());
+                  if (snapshot.connectionState == ConnectionState.waiting && !snapshot.hasData) {
+                    return const MeetraLoadingView();
+                  }
+                  if (snapshot.hasError) {
+                    return const EmptyState(
+                      icon: Icons.lock_outline_rounded,
+                      title: "Can't open this chat",
+                      message: 'You may not be a member of this conversation anymore.',
+                    );
                   }
                   final msgs = (snapshot.data ?? [])
                       .where((m) => !m.deletedFor.contains(_currentUserId))
                       .toList();
                   if (msgs.isEmpty) {
-                    return Center(
-                      child: Column(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          const Text(
-                            '💬',
-                            style: TextStyle(
-                              fontSize: 48,
-                              fontFamily: 'sans-serif',
-                              fontFamilyFallback: [
-                                'Apple Color Emoji',
-                                'Noto Color Emoji',
-                                'Segoe UI Emoji',
-                              ],
-                            ),
-                          ),
-                          const SizedBox(height: 12),
-                          Text(
-                            'No messages yet.\nStart the conversation!',
-                            style: TextStyle(color: Colors.grey[600]),
-                            textAlign: TextAlign.center,
-                          ),
-                        ],
-                      ),
+                    return EmptyState(
+                      icon: Icons.waving_hand_rounded,
+                      title: 'Say hi 👋',
+                      message: widget.isGroup
+                          ? 'Be the first to start the group conversation.'
+                          : 'Start the conversation with ${widget.receiverName}.',
                     );
                   }
 
@@ -939,7 +914,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                       final m = msgs[idx];
                       final isMe = m.senderId == _currentUserId;
                       final isSelected = _selectedMessageIds.contains(m.id);
-                      return _MessageBubble(
+                      final bubble = _MessageBubble(
+                        key: ValueKey(m.id),
                         message: m,
                         isMe: isMe,
                         isGroup: widget.isGroup,
@@ -952,6 +928,15 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                           }
                         },
                       );
+                      // Only the newest few messages animate in.
+                      return idx >= msgs.length - 3
+                          ? FadeSlideIn(
+                              key: ValueKey('in_${m.id}'),
+                              duration: const Duration(milliseconds: 380),
+                              beginOffset: Offset(isMe ? 30 : -30, 10),
+                              child: bubble,
+                            )
+                          : bubble;
                     },
                   );
                 },
@@ -975,41 +960,41 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   }
 
   PreferredSizeWidget _buildNormalAppBar() {
+    final name = widget.receiverName.trim().isEmpty ? (widget.isGroup ? 'Group' : 'Student') : widget.receiverName;
     return AppBar(
       titleSpacing: 0,
+      leading: IconButton(
+        icon: const Icon(Icons.arrow_back_rounded),
+        tooltip: 'Back',
+        onPressed: () => Navigator.maybePop(context),
+      ),
       title: Row(
         children: [
-          CircleAvatar(
-            radius: 18,
-            backgroundColor: AppTheme.primaryBlue.withValues(alpha: 0.15),
-            child: Text(
-              widget.receiverName[0].toUpperCase(),
-              style: const TextStyle(
-                fontSize: 16,
-                fontWeight: FontWeight.bold,
-                color: AppTheme.primaryBlue,
-              ),
-            ),
-          ),
-          const SizedBox(width: 10),
+          widget.isGroup
+              ? Container(
+                  width: 40,
+                  height: 40,
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(13),
+                    gradient: AppTheme.brandGradient,
+                  ),
+                  child: Text(MeetraAvatar.initialsOf(name),
+                      style: const TextStyle(fontWeight: FontWeight.w800, color: Colors.white)),
+                )
+              : Hero(tag: 'avatar_${widget.receiverId}', child: MeetraAvatar(name: name, radius: 20)),
+          const SizedBox(width: 12),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
+                Text(name,
+                    style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis),
                 Text(
-                  widget.receiverName,
-                  style: const TextStyle(
-                    fontSize: 16,
-                    fontWeight: FontWeight.bold,
-                  ),
-                ),
-                const Text(
-                  'online',
-                  style: TextStyle(
-                    fontSize: 11,
-                    color: Colors.green,
-                    fontWeight: FontWeight.bold,
-                  ),
+                  widget.isGroup ? 'Group chat' : 'Direct message',
+                  style: const TextStyle(fontSize: 11.5, color: AppTheme.textMuted, fontWeight: FontWeight.w600),
                 ),
               ],
             ),
@@ -1019,21 +1004,18 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       actions: [
         if (!widget.isGroup) ...[
           IconButton(
-            icon: const Icon(Icons.phone_outlined, color: AppTheme.primaryBlue),
+            icon: const Icon(Icons.call_rounded, color: AppTheme.secondaryTeal),
             onPressed: () => _navigateToCallScreen(false),
-            tooltip: 'Voice Call',
+            tooltip: 'Voice call',
           ),
           IconButton(
-            icon: const Icon(
-              Icons.videocam_outlined,
-              color: AppTheme.primaryBlue,
-            ),
+            icon: const Icon(Icons.videocam_rounded, color: AppTheme.secondaryTeal),
             onPressed: () => _navigateToCallScreen(true),
-            tooltip: 'Video Call',
+            tooltip: 'Video call',
           ),
         ],
         PopupMenuButton<String>(
-          icon: const Icon(Icons.more_vert, color: AppTheme.primaryBlue),
+          icon: const Icon(Icons.more_vert_rounded),
           onSelected: (val) {
             if (val == 'report') {
               if (widget.isGroup) {
@@ -1044,7 +1026,16 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
             }
           },
           itemBuilder: (ctx) => [
-            PopupMenuItem(value: 'report', child: Text(widget.isGroup ? 'Report Participant' : 'Report User')),
+            PopupMenuItem(
+              value: 'report',
+              child: Row(
+                children: [
+                  const Icon(Icons.flag_rounded, color: AppTheme.danger, size: 20),
+                  const SizedBox(width: 10),
+                  Text(widget.isGroup ? 'Report a participant' : 'Report user'),
+                ],
+              ),
+            ),
           ],
         ),
       ],
@@ -1135,7 +1126,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
             _showEmojiPicker
                 ? Icons.keyboard
                 : Icons.sentiment_satisfied_alt_outlined,
-            color: Colors.grey[500],
+            color: AppTheme.textMuted,
           ),
           onPressed: () {
             setState(() {
@@ -1153,7 +1144,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
             maxLines: null,
             decoration: const InputDecoration(
               hintText: 'Message',
+              filled: false,
               border: InputBorder.none,
+              enabledBorder: InputBorder.none,
+              focusedBorder: InputBorder.none,
               isDense: true,
               contentPadding: EdgeInsets.symmetric(vertical: 10),
             ),
@@ -1165,7 +1159,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
           ),
         ),
         PopupMenuButton<String>(
-          icon: Icon(Icons.attach_file, color: Colors.grey[500]),
+          icon: const Icon(Icons.attach_file_rounded, color: AppTheme.textMuted),
           onSelected: (val) {
             if (val == 'image') _pickAndSendImage();
             if (val == 'file') _pickAndSendFile();
@@ -1194,7 +1188,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
           ],
         ),
         IconButton(
-          icon: Icon(Icons.camera_alt, color: Colors.grey[500]),
+          icon: const Icon(Icons.photo_camera_rounded, color: AppTheme.textMuted),
           onPressed: _pickAndSendImage,
         ),
       ],
@@ -1211,14 +1205,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     }
 
     if (_isSending) {
-      return const Center(
-        key: ValueKey('sending_indicator'),
-        child: SizedBox(
-          width: 20,
-          height: 20,
-          child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
-        ),
-      );
+      return const Center(key: ValueKey('sending_indicator'), child: MeetraLoader.small());
     }
 
     return IconButton(
@@ -1244,15 +1231,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
             child: Container(
               constraints: const BoxConstraints(minHeight: 48),
               decoration: BoxDecoration(
-                color: Theme.of(context).cardColor,
-                borderRadius: BorderRadius.circular(25),
-                boxShadow: [
-                  BoxShadow(
-                    color: Colors.black.withValues(alpha: 0.05),
-                    blurRadius: 4,
-                    offset: const Offset(0, 2),
-                  ),
-                ],
+                color: Colors.white.withValues(alpha: 0.08),
+                borderRadius: BorderRadius.circular(26),
+                border: Border.all(color: Colors.white.withValues(alpha: 0.12)),
               ),
               child: ClipRRect(
                 borderRadius: BorderRadius.circular(25),
@@ -1271,14 +1252,20 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
           ),
           const SizedBox(width: 8),
           AnimatedContainer(
-            duration: const Duration(milliseconds: 150),
-            height: 48,
-            width: 48,
+            duration: AppTheme.medium,
+            curve: Curves.easeOutBack,
+            height: 50,
+            width: 50,
             decoration: BoxDecoration(
               shape: BoxShape.circle,
-              color: _isRecording
-                  ? AppTheme.secondaryTeal
-                  : AppTheme.primaryBlue,
+              gradient: _isRecording ? AppTheme.warmGradient : AppTheme.brandGradient,
+              boxShadow: [
+                BoxShadow(
+                  color: (_isRecording ? AppTheme.accentNeon : AppTheme.primaryBlue).withValues(alpha: 0.5),
+                  blurRadius: 16,
+                  spreadRadius: -2,
+                ),
+              ],
             ),
             child: AnimatedSwitcher(
               duration: const Duration(milliseconds: 150),
@@ -1292,45 +1279,56 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
 
   void _showReportDialog(BuildContext context) {
     final reasonCtrl = TextEditingController();
-    showDialog(
+    var sending = false;
+    showDialog<void>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Report User'),
-        content: TextField(
-          controller: reasonCtrl,
-          decoration: const InputDecoration(hintText: 'Reason for report'),
-          maxLines: 3,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setInner) => PremiumDialog(
+          title: 'Report ${widget.receiverName}',
+          icon: Icons.flag_rounded,
+          content: TextField(
+            controller: reasonCtrl,
+            maxLines: 3,
+            maxLength: 500,
+            decoration: const InputDecoration(hintText: 'What happened?'),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+            const SizedBox(width: 8),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(backgroundColor: AppTheme.danger),
+              onPressed: sending
+                  ? null
+                  : () async {
+                      final reason = reasonCtrl.text.trim();
+                      if (reason.isEmpty) {
+                        showMeetraSnack(context, 'Please describe the problem.', type: SnackType.warning);
+                        return;
+                      }
+                      setInner(() => sending = true);
+                      try {
+                        await ref.read(reportRepositoryProvider).submitReport(ReportModel(
+                              id: '',
+                              reportedUser: widget.receiverId,
+                              reportedUserName: widget.receiverName,
+                              reason: reason,
+                              status: 'pending',
+                            ));
+                        if (ctx.mounted) Navigator.pop(ctx);
+                        if (mounted) {
+                          showMeetraSnack(context, 'Report sent. Our moderators will review it.', type: SnackType.success);
+                        }
+                      } catch (e) {
+                        if (ctx.mounted) setInner(() => sending = false);
+                        if (mounted) showMeetraSnack(context, 'Could not send report: $e', type: SnackType.error);
+                      }
+                    },
+              child: sending ? const MeetraLoader.small() : const Text('Report'),
+            ),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel'),
-          ),
-          TextButton(
-            onPressed: () async {
-              if (reasonCtrl.text.isNotEmpty) {
-                await ref
-                    .read(reportRepositoryProvider)
-                    .submitReport(
-                      ReportModel(
-                        id: '',
-                        reportedUser: widget.receiverId,
-                        reason: reasonCtrl.text,
-                        status: 'pending',
-                      ),
-                    );
-                if (!ctx.mounted) return;
-                Navigator.pop(ctx);
-                ScaffoldMessenger.of(ctx).showSnackBar(
-                  const SnackBar(content: Text('Report submitted.')),
-                );
-              }
-            },
-            child: const Text('Report'),
-          ),
-        ],
       ),
-    );
+    ).whenComplete(reasonCtrl.dispose);
   }
 
   void _showReportParticipantDialog(BuildContext context) {
@@ -1386,6 +1384,7 @@ class _MessageBubble extends StatefulWidget {
   final VoidCallback onTap;
 
   const _MessageBubble({
+    super.key,
     required this.message,
     required this.isMe,
     required this.isGroup,
@@ -1558,9 +1557,10 @@ class _MessageBubbleState extends State<_MessageBubble> {
       onLongPress: widget.onLongPress,
       onTap: widget.onTap,
       child: Container(
-        color: widget.isSelected
-            ? AppTheme.primaryBlue.withValues(alpha: 0.15)
-            : Colors.transparent,
+        decoration: BoxDecoration(
+          color: widget.isSelected ? AppTheme.primaryBlue.withValues(alpha: 0.18) : Colors.transparent,
+          borderRadius: BorderRadius.circular(16),
+        ),
         width: double.infinity,
         padding: const EdgeInsets.symmetric(horizontal: 4),
         child: Align(
@@ -1570,18 +1570,10 @@ class _MessageBubbleState extends State<_MessageBubble> {
             crossAxisAlignment: CrossAxisAlignment.end,
             children: [
               if (!widget.isMe) ...[
-                CircleAvatar(
+                MeetraAvatar(
+                  name: _senderUser?.name ?? '?',
+                  imageUrl: _senderUser?.profileImage,
                   radius: 14,
-                  backgroundColor: Colors.grey[300],
-                  backgroundImage:
-                      _senderUser != null &&
-                          _senderUser!.profileImage.isNotEmpty
-                      ? NetworkImage(_senderUser!.profileImage)
-                      : null,
-                  child:
-                      _senderUser == null || _senderUser!.profileImage.isEmpty
-                      ? const Icon(Icons.person, size: 16, color: Colors.white)
-                      : null,
                 ),
                 const SizedBox(width: 6),
               ],
@@ -1595,22 +1587,26 @@ class _MessageBubbleState extends State<_MessageBubble> {
                           vertical: 10,
                         ),
                   decoration: BoxDecoration(
+                    gradient: widget.isMe ? AppTheme.brandGradient : null,
                     color: widget.isMe
-                        ? (widget.isSelected
-                              ? AppTheme.primaryBlue.withValues(alpha: 0.8)
-                              : AppTheme.primaryBlue)
-                        : (widget.isSelected
-                              ? Colors.grey[300]
-                              : Colors.grey[200]),
+                        ? null
+                        : Colors.white.withValues(alpha: widget.isSelected ? 0.16 : 0.08),
+                    border: widget.isMe ? null : Border.all(color: Colors.white.withValues(alpha: 0.1)),
+                    boxShadow: widget.isMe
+                        ? [
+                            BoxShadow(
+                              color: AppTheme.primaryBlue.withValues(alpha: 0.3),
+                              blurRadius: 14,
+                              spreadRadius: -4,
+                              offset: const Offset(0, 6),
+                            ),
+                          ]
+                        : null,
                     borderRadius: BorderRadius.only(
-                      topLeft: const Radius.circular(16),
-                      topRight: const Radius.circular(16),
-                      bottomLeft: widget.isMe
-                          ? const Radius.circular(16)
-                          : Radius.zero,
-                      bottomRight: widget.isMe
-                          ? Radius.zero
-                          : const Radius.circular(16),
+                      topLeft: const Radius.circular(20),
+                      topRight: const Radius.circular(20),
+                      bottomLeft: Radius.circular(widget.isMe ? 20 : 6),
+                      bottomRight: Radius.circular(widget.isMe ? 6 : 20),
                     ),
                   ),
                   constraints: BoxConstraints(
@@ -1629,30 +1625,27 @@ class _MessageBubbleState extends State<_MessageBubble> {
                             style: TextStyle(
                               fontSize: 11,
                               fontWeight: FontWeight.bold,
-                              color: Colors.blue[900],
+                              color: AppTheme.secondaryTeal,
                             ),
                           ),
                         ),
 
                       if (_isImageUrl) ...[
                         GestureDetector(
-                          onTap: () {
-                            Navigator.push(
-                              context,
-                              MaterialPageRoute(
-                                builder: (context) => FullScreenImageViewer(
-                                  imageUrl: _extractedUrl,
-                                  title: 'Photo',
-                                ),
-                              ),
-                            );
-                          },
+                          onTap: () => openFilePreview(context, _extractedUrl, 'Photo.${extFromUrl(_extractedUrl, 'photo')}'),
                           child: ClipRRect(
-                            borderRadius: BorderRadius.circular(8),
+                            borderRadius: BorderRadius.circular(14),
                             child: Image.network(
                               _extractedUrl,
-                              width: 200,
+                              width: 220,
                               fit: BoxFit.cover,
+                              loadingBuilder: (context, child, progress) => progress == null
+                                  ? child
+                                  : const SizedBox(
+                                      width: 220,
+                                      height: 160,
+                                      child: Shimmer(child: SkeletonBox(width: 220, height: 160, radius: 14)),
+                                    ),
                               errorBuilder: (context, error, stackTrace) =>
                                   const Text('Image failed to load'),
                             ),
@@ -1674,17 +1667,13 @@ class _MessageBubbleState extends State<_MessageBubble> {
                               Icon(
                                 Icons.open_in_new,
                                 size: 16,
-                                color: widget.isMe
-                                    ? Colors.white70
-                                    : AppTheme.primaryBlue,
+                                color: widget.isMe ? Colors.white70 : AppTheme.secondaryTeal,
                               ),
                               const SizedBox(width: 6),
                               Text(
                                 _fileLabel,
                                 style: TextStyle(
-                                  color: widget.isMe
-                                      ? Colors.white
-                                      : AppTheme.primaryBlue,
+                                  color: widget.isMe ? Colors.white : AppTheme.secondaryTeal,
                                   decoration: TextDecoration.underline,
                                   fontSize: 14,
                                 ),
@@ -1706,7 +1695,7 @@ class _MessageBubbleState extends State<_MessageBubble> {
                                   ? Colors.redAccent
                                   : (widget.isMe
                                         ? Colors.white70
-                                        : Colors.black54),
+                                        : Colors.white60),
                               size: 18,
                             ),
                             const SizedBox(width: 8),
@@ -1715,7 +1704,7 @@ class _MessageBubbleState extends State<_MessageBubble> {
                               style: TextStyle(
                                 color: widget.isMe
                                     ? Colors.white
-                                    : Colors.black87,
+                                    : Colors.white,
                                 fontSize: 14,
                                 fontWeight: FontWeight.w500,
                               ),
@@ -1726,7 +1715,7 @@ class _MessageBubbleState extends State<_MessageBubble> {
                         Text(
                           widget.message.message,
                           style: TextStyle(
-                            color: widget.isMe ? Colors.white : Colors.black87,
+                            color: widget.isMe ? Colors.white : Colors.white,
                             fontSize: 15,
                             fontFamilyFallback: const [
                               'Apple Color Emoji',
@@ -1748,7 +1737,7 @@ class _MessageBubbleState extends State<_MessageBubble> {
                                 fontSize: 9,
                                 color: widget.isMe
                                     ? Colors.white70
-                                    : Colors.black54,
+                                    : Colors.white60,
                               ),
                             ),
                             if (widget.isMe) ...[
@@ -1829,7 +1818,7 @@ class _MessageBubbleState extends State<_MessageBubble> {
                       : AppTheme.primaryBlue,
                   inactiveTrackColor: widget.isMe
                       ? Colors.white30
-                      : Colors.grey[400],
+                      : Colors.white38,
                   thumbColor: widget.isMe ? Colors.white : AppTheme.primaryBlue,
                 ),
                 child: Slider(
@@ -1863,7 +1852,7 @@ class _MessageBubbleState extends State<_MessageBubble> {
                     '${_formatDuration(_position)} / ${_formatDuration(_duration)}',
                     style: TextStyle(
                       fontSize: 9,
-                      color: widget.isMe ? Colors.white70 : Colors.black54,
+                      color: widget.isMe ? Colors.white70 : Colors.white60,
                     ),
                   ),
                   Row(
@@ -1872,7 +1861,7 @@ class _MessageBubbleState extends State<_MessageBubble> {
                         DateFormat('hh:mm a').format(widget.message.timestamp),
                         style: TextStyle(
                           fontSize: 9,
-                          color: widget.isMe ? Colors.white70 : Colors.black54,
+                          color: widget.isMe ? Colors.white70 : Colors.white60,
                         ),
                       ),
                       if (widget.isMe) ...[
@@ -1896,7 +1885,7 @@ class _MessageBubbleState extends State<_MessageBubble> {
           child: Container(
             padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
             decoration: BoxDecoration(
-              color: widget.isMe ? Colors.white24 : Colors.grey[300],
+              color: widget.isMe ? Colors.white24 : Colors.white24,
               borderRadius: BorderRadius.circular(8),
             ),
             child: Text(
@@ -1904,7 +1893,7 @@ class _MessageBubbleState extends State<_MessageBubble> {
               style: TextStyle(
                 fontSize: 10,
                 fontWeight: FontWeight.bold,
-                color: widget.isMe ? Colors.white : Colors.black87,
+                color: widget.isMe ? Colors.white : Colors.white,
               ),
             ),
           ),
@@ -1971,534 +1960,6 @@ class _AudioWaveSimulator extends StatelessWidget {
   }
 }
 
-// ==========================================
-// MEDIA PREVIEW & LAUNCHING HELPERS
-// ==========================================
-Future<void> _showFileOptionsDialog(
-  BuildContext context,
-  String fileUrl,
-  String fileName,
-) async {
-  final cleanUrl = fileUrl.replaceFirst(RegExp(r'^http://'), 'https://');
-  final ext = _extFromUrl(cleanUrl, fileName);
-
-  await showDialog(
-    context: context,
-    builder: (ctx) => Dialog(
-      backgroundColor: Colors.transparent,
-      elevation: 0,
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(24),
-        child: BackdropFilter(
-          filter: ImageFilter.blur(sigmaX: 15, sigmaY: 15),
-          child: Container(
-            decoration: BoxDecoration(
-              gradient: LinearGradient(
-                colors: [
-                  Colors.black.withValues(alpha: 0.85),
-                  const Color(0xFF1E293B).withValues(alpha: 0.85),
-                ],
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-              ),
-              borderRadius: BorderRadius.circular(24),
-              border: Border.all(
-                color: Colors.white.withValues(alpha: 0.15),
-                width: 1.5,
-              ),
-            ),
-            padding: const EdgeInsets.all(24),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text(
-                  'File Options',
-                  style: TextStyle(
-                    fontSize: 20,
-                    fontWeight: FontWeight.bold,
-                    color: Colors.white,
-                  ),
-                ),
-                const SizedBox(height: 8),
-                Text(
-                  fileName,
-                  style: const TextStyle(fontSize: 13, color: Colors.white70),
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                ),
-                const SizedBox(height: 24),
-                // Preview Option
-                ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  leading: Container(
-                    padding: const EdgeInsets.all(8),
-                    decoration: BoxDecoration(
-                      color: AppTheme.primaryBlue.withValues(alpha: 0.2),
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    child: const Icon(
-                      Icons.remove_red_eye_outlined,
-                      color: AppTheme.primaryBlue,
-                    ),
-                  ),
-                  title: const Text(
-                    'Preview / Open',
-                    style: TextStyle(
-                      color: Colors.white,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                  subtitle: const Text(
-                    'Open locally on your device',
-                    style: TextStyle(color: Colors.white54, fontSize: 12),
-                  ),
-                  onTap: () {
-                    Navigator.pop(ctx);
-                    _downloadAndOpenFile(context, cleanUrl, fileName, ext);
-                  },
-                ),
-                const Divider(color: Colors.white12, height: 20),
-                // Download Option
-                ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  leading: Container(
-                    padding: const EdgeInsets.all(8),
-                    decoration: BoxDecoration(
-                      color: AppTheme.secondaryTeal.withValues(alpha: 0.2),
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    child: const Icon(
-                      Icons.download_outlined,
-                      color: AppTheme.secondaryTeal,
-                    ),
-                  ),
-                  title: const Text(
-                    'Download to Device',
-                    style: TextStyle(
-                      color: Colors.white,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                  subtitle: const Text(
-                    'Save a permanent copy of the file',
-                    style: TextStyle(color: Colors.white54, fontSize: 12),
-                  ),
-                  onTap: () async {
-                    Navigator.pop(ctx);
-                    await _downloadFileToDevice(context, cleanUrl, fileName);
-                  },
-                ),
-                const SizedBox(height: 16),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.end,
-                  children: [
-                    TextButton(
-                      onPressed: () => Navigator.pop(ctx),
-                      child: const Text(
-                        'Cancel',
-                        style: TextStyle(color: Colors.white70),
-                      ),
-                    ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    ),
-  );
-}
-
-Future<Directory> getAppDownloadsDirectory() async {
-  Directory? dir;
-  try {
-    if (Platform.isAndroid) {
-      dir = await getDownloadsDirectory();
-    } else if (Platform.isIOS) {
-      dir = await getApplicationDocumentsDirectory();
-    }
-  } catch (e) {
-    debugPrint('Error getting downloads directory: $e');
-  }
-  dir ??= await getExternalStorageDirectory();
-  dir ??= await getApplicationDocumentsDirectory();
-  return dir;
-}
-
-Future<String> _getUniqueFilePath(
-  Directory directory,
-  String fileName,
-  String ext,
-) async {
-  final dotIndex = fileName.lastIndexOf('.');
-  final baseName = dotIndex != -1 ? fileName.substring(0, dotIndex) : fileName;
-
-  String filePath = '${directory.path}/$baseName.$ext';
-  int counter = 1;
-  while (await File(filePath).exists()) {
-    filePath = '${directory.path}/$baseName ($counter).$ext';
-    counter++;
-  }
-  return filePath;
-}
-
-Future<void> _downloadFileToDevice(
-  BuildContext context,
-  String fileUrl,
-  String fileName,
-) async {
-  final httpsUrl = fileUrl.replaceFirst(RegExp(r'^http://'), 'https://');
-  final urlFileName = Uri.parse(httpsUrl).path.split('/').last;
-  final ext = _extFromUrl(
-    httpsUrl,
-    urlFileName.isNotEmpty ? urlFileName : fileName,
-  );
-
-  if (context.mounted) {
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(
-        content: Row(
-          children: [
-            SizedBox(
-              width: 20,
-              height: 20,
-              child: CircularProgressIndicator(
-                color: Colors.white,
-                strokeWidth: 2,
-              ),
-            ),
-            SizedBox(width: 12),
-            Text('Downloading file...'),
-          ],
-        ),
-        duration: Duration(seconds: 15),
-      ),
-    );
-  }
-
-  try {
-    final response = await http.get(Uri.parse(httpsUrl).removeFragment());
-    if (response.statusCode != 200) {
-      if (response.statusCode == 401 && httpsUrl.contains('cloudinary.com')) {
-        throw Exception(
-          'Cloudinary is blocking PDF downloads (401). Please go to Cloudinary Console -> Settings -> Security -> Restricted media types, and uncheck PDF.',
-        );
-      }
-      throw Exception('Download failed: ${response.statusCode}');
-    }
-
-    final downloadsDir = await getAppDownloadsDirectory();
-    final safeFileName = fileName.contains('.') ? fileName : '$fileName.$ext';
-    final filePath = await _getUniqueFilePath(downloadsDir, safeFileName, ext);
-
-    await File(filePath).writeAsBytes(response.bodyBytes);
-
-    if (context.mounted) {
-      ScaffoldMessenger.of(context).hideCurrentSnackBar();
-
-      showDialog(
-        context: context,
-        builder: (dCtx) => AlertDialog(
-          backgroundColor: const Color(0xFF1E293B),
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(16),
-          ),
-          title: const Row(
-            children: [
-              Icon(Icons.check_circle_outline, color: AppTheme.secondaryTeal),
-              SizedBox(width: 8),
-              Text('Download Complete', style: TextStyle(color: Colors.white)),
-            ],
-          ),
-          content: Text(
-            'The file has been saved to your device:\n\n${filePath.split('/').last}',
-            style: const TextStyle(color: Colors.white70),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(dCtx),
-              child: const Text(
-                'Close',
-                style: TextStyle(color: Colors.white70),
-              ),
-            ),
-            ElevatedButton(
-              style: ElevatedButton.styleFrom(
-                backgroundColor: AppTheme.primaryBlue,
-              ),
-              onPressed: () async {
-                Navigator.pop(dCtx);
-                final result = await OpenFilex.open(filePath);
-                if (result.type != ResultType.done && context.mounted) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(
-                      content: Text('Cannot open file: ${result.message}'),
-                    ),
-                  );
-                }
-              },
-              child: const Text(
-                'Open File',
-                style: TextStyle(color: Colors.white),
-              ),
-            ),
-          ],
-        ),
-      );
-    }
-  } catch (e) {
-    if (context.mounted) {
-      ScaffoldMessenger.of(context).hideCurrentSnackBar();
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Download failed: $e'),
-          backgroundColor: Colors.redAccent,
-        ),
-      );
-    }
-  }
-}
-
-void openFilePreview(BuildContext context, String rawUrl, String fileName) {
-  // Force https so Android cleartext-traffic policy doesn't block http URLs
-  final fileUrl = rawUrl.replaceFirst(RegExp(r'^http://'), 'https://');
-  final ext = _extFromUrl(fileUrl, fileName);
-
-  // Images → in-app full-screen viewer directly
-  if (['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp'].contains(ext)) {
-    Navigator.push(
-      context,
-      MaterialPageRoute(
-        builder: (context) =>
-            FullScreenImageViewer(imageUrl: fileUrl, title: fileName),
-      ),
-    );
-    return;
-  }
-
-  // Everything else → show file options dialog
-  _showFileOptionsDialog(context, fileUrl, fileName);
-}
-
-Future<void> _downloadAndOpenFile(
-  BuildContext context,
-  String fileUrl,
-  String fileName,
-  String ext,
-) async {
-  if (kIsWeb) {
-    try {
-      launchUrl(Uri.parse(fileUrl), mode: LaunchMode.externalApplication);
-    } catch (_) {}
-    return;
-  }
-
-  if (context.mounted) {
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(
-        content: Row(
-          children: [
-            SizedBox(
-              width: 20,
-              height: 20,
-              child: CircularProgressIndicator(
-                color: Colors.white,
-                strokeWidth: 2,
-              ),
-            ),
-            SizedBox(width: 12),
-            Text('Opening file...'),
-          ],
-        ),
-        duration: Duration(seconds: 10),
-      ),
-    );
-  }
-
-  try {
-    final response = await http.get(Uri.parse(fileUrl).removeFragment());
-    if (response.statusCode != 200) {
-      if (response.statusCode == 401 && fileUrl.contains('cloudinary.com')) {
-        throw Exception(
-          'Cloudinary is blocking PDF downloads (401). Please go to Cloudinary Console -> Settings -> Security -> Restricted media types, and uncheck PDF.',
-        );
-      }
-      throw Exception('Download failed: ${response.statusCode}');
-    }
-    Directory? baseDir;
-    if (Platform.isAndroid) {
-      baseDir = await getExternalStorageDirectory();
-    }
-    baseDir ??= await getTemporaryDirectory();
-
-    final safeFileName = fileName.contains('.') ? fileName : '$fileName.$ext';
-    final filePath = '${baseDir.path}/$safeFileName';
-    await File(filePath).writeAsBytes(response.bodyBytes);
-
-    if (context.mounted) {
-      ScaffoldMessenger.of(context).hideCurrentSnackBar();
-    }
-
-    final result = await OpenFilex.open(filePath);
-    if (result.type != ResultType.done && context.mounted) {
-      final confirmed = await showDialog<bool>(
-        context: context,
-        builder: (dCtx) => AlertDialog(
-          backgroundColor: const Color(0xFF1E293B),
-          title: const Text(
-            'Unsupported File',
-            style: TextStyle(color: Colors.white),
-          ),
-          content: Text(
-            'No local app found to open this $ext file. Would you like to open it in a web browser?',
-            style: const TextStyle(color: Colors.white70),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(dCtx, false),
-              child: const Text(
-                'Cancel',
-                style: TextStyle(color: Colors.white70),
-              ),
-            ),
-            ElevatedButton(
-              style: ElevatedButton.styleFrom(
-                backgroundColor: AppTheme.primaryBlue,
-              ),
-              onPressed: () => Navigator.pop(dCtx, true),
-              child: const Text(
-                'Open Browser',
-                style: TextStyle(color: Colors.white),
-              ),
-            ),
-          ],
-        ),
-      );
-      if (confirmed == true) {
-        await launchUrl(
-          Uri.parse(fileUrl),
-          mode: LaunchMode.externalApplication,
-        );
-      }
-    }
-  } catch (e) {
-    if (context.mounted) {
-      ScaffoldMessenger.of(context).hideCurrentSnackBar();
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('Error opening file: $e')));
-    }
-  }
-}
-
-String _extFromUrl(String url, String fileName) {
-  // 1. Try fragment parameter first (looks like #ext=pdf)
-  try {
-    final uri = Uri.parse(url);
-    final frag = uri.fragment;
-    if (frag.startsWith('ext=')) {
-      return frag.substring(4).toLowerCase();
-    }
-    if (frag.isNotEmpty && !frag.contains('=')) {
-      return frag.toLowerCase();
-    }
-  } catch (_) {}
-
-  // 2. Try query parameter 'ext'
-  try {
-    final uri = Uri.parse(url);
-    final extParam = uri.queryParameters['ext'];
-    if (extParam != null && extParam.isNotEmpty) {
-      return extParam.toLowerCase();
-    }
-  } catch (_) {}
-
-  // 3. Try filename parameter
-  final nameParts = fileName.split('.');
-  if (nameParts.length > 1) {
-    final possibleExt = nameParts.last.toLowerCase();
-    if (possibleExt.length >= 2 && possibleExt.length <= 5) {
-      return possibleExt;
-    }
-  }
-
-  // 4. Try URL path extension
-  try {
-    final urlPath = Uri.parse(url).path;
-    final pathParts = urlPath.split('.');
-    if (pathParts.length > 1)
-      return pathParts.last.split('?').first.toLowerCase();
-  } catch (_) {}
-
-  return 'bin';
-}
-
-class FullScreenImageViewer extends StatelessWidget {
-  final String imageUrl;
-  final String title;
-
-  const FullScreenImageViewer({
-    super.key,
-    required this.imageUrl,
-    required this.title,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: Colors.black,
-      appBar: AppBar(
-        backgroundColor: Colors.black,
-        elevation: 0,
-        iconTheme: const IconThemeData(color: Colors.white),
-        title: Text(
-          title,
-          style: const TextStyle(color: Colors.white, fontSize: 16),
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-        ),
-        actions: [
-          IconButton(
-            icon: const Icon(Icons.open_in_new),
-            onPressed: () async {
-              final uri = Uri.parse(imageUrl);
-              try {
-                await launchUrl(uri, mode: LaunchMode.externalApplication);
-              } catch (_) {}
-            },
-          ),
-        ],
-      ),
-      body: Center(
-        child: InteractiveViewer(
-          minScale: 0.5,
-          maxScale: 4.0,
-          child: Image.network(
-            imageUrl,
-            fit: BoxFit.contain,
-            loadingBuilder: (context, child, loadingProgress) {
-              if (loadingProgress == null) return child;
-              return const Center(
-                child: CircularProgressIndicator(color: Colors.white),
-              );
-            },
-            errorBuilder: (context, error, stackTrace) {
-              return const Center(
-                child: Text(
-                  'Failed to load image',
-                  style: TextStyle(color: Colors.white),
-                ),
-              );
-            },
-          ),
-        ),
-      ),
-    );
-  }
-}
-
 class _ReportParticipantDialog extends ConsumerStatefulWidget {
   final String groupId;
   const _ReportParticipantDialog({required this.groupId});
@@ -2511,7 +1972,7 @@ class _ReportParticipantDialogState extends ConsumerState<_ReportParticipantDial
   final _reasonCtrl = TextEditingController();
   List<UserModel> _members = [];
   UserModel? _selectedUser;
-  File? _evidenceFile;
+  XFile? _evidence;
   bool _isLoading = true;
   bool _isSubmitting = false;
 
@@ -2521,29 +1982,19 @@ class _ReportParticipantDialogState extends ConsumerState<_ReportParticipantDial
     _fetchMembers();
   }
 
+  @override
+  void dispose() {
+    _reasonCtrl.dispose();
+    super.dispose();
+  }
+
   Future<void> _fetchMembers() async {
     try {
-      final db = FirebaseFirestore.instance;
-      final groupDoc = await db.collection('groups').doc(widget.groupId).get();
-      if (!groupDoc.exists) {
-        if (mounted) setState(() => _isLoading = false);
-        return;
-      }
-      final group = GroupModel.fromMap(groupDoc.data()!, groupDoc.id);
-      
-      final currentUserId = ref.read(authRepositoryProvider).currentUser?.id;
-      final memberIds = group.members.where((id) => id != currentUserId).toList();
-
-      List<UserModel> users = [];
-      for (final id in memberIds) {
-        final userDoc = await db.collection('users').doc(id).get();
-        if (userDoc.exists) {
-          users.add(UserModel.fromMap(userDoc.data()!, userDoc.id));
-        }
-      }
+      final me = ref.read(currentUserIdProvider);
+      final members = await ref.read(groupRepositoryProvider).getGroupMembers(widget.groupId);
       if (mounted) {
         setState(() {
-          _members = users;
+          _members = members.where((m) => m.id != me).toList();
           _isLoading = false;
         });
       }
@@ -2553,78 +2004,90 @@ class _ReportParticipantDialogState extends ConsumerState<_ReportParticipantDial
   }
 
   Future<void> _pickImage() async {
-    final picker = ImagePicker();
-    final picked = await picker.pickImage(source: ImageSource.gallery);
-    if (picked != null) {
-      setState(() {
-        _evidenceFile = File(picked.path);
-      });
-    }
+    final picked = await ImagePicker().pickImage(source: ImageSource.gallery, imageQuality: 80);
+    if (picked != null && mounted) setState(() => _evidence = picked);
   }
 
   Future<void> _submit() async {
-    if (_selectedUser == null || _reasonCtrl.text.isEmpty) return;
+    final reason = _reasonCtrl.text.trim();
+    if (_selectedUser == null || reason.isEmpty) {
+      showMeetraSnack(context, 'Pick a participant and describe the problem.', type: SnackType.warning);
+      return;
+    }
     setState(() => _isSubmitting = true);
     try {
       String? evidenceUrl;
-      if (_evidenceFile != null) {
-        evidenceUrl = await CloudinaryService.uploadImage(_evidenceFile!);
+      final evidence = _evidence;
+      if (evidence != null) {
+        evidenceUrl = kIsWeb
+            ? await CloudinaryService.uploadImage(await evidence.readAsBytes(), evidence.name)
+            : await CloudinaryService.uploadImage(File(evidence.path));
       }
-      
-      final report = ReportModel(
-        id: '',
-        reportedUser: _selectedUser!.id,
-        reportedUserName: _selectedUser!.name,
-        reason: _reasonCtrl.text,
-        status: 'pending',
-        evidenceUrl: evidenceUrl,
-      );
-      
-      await ref.read(reportRepositoryProvider).submitReport(report);
-      
+
+      await ref.read(reportRepositoryProvider).submitReport(ReportModel(
+            id: '',
+            reportedUser: _selectedUser!.id,
+            reportedUserName: _selectedUser!.name,
+            reason: reason,
+            status: 'pending',
+            evidenceUrl: evidenceUrl,
+          ));
+
       if (mounted) {
+        final messengerContext = Navigator.of(context).context;
         Navigator.pop(context);
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Report submitted successfully.')));
+        showMeetraSnack(messengerContext, 'Report sent. Our moderators will review it.', type: SnackType.success);
       }
     } catch (e) {
       if (mounted) {
         setState(() => _isSubmitting = false);
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Error: $e')));
+        showMeetraSnack(context, 'Could not send report: $e', type: SnackType.error);
       }
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    return AlertDialog(
-      title: const Text('Report Participant'),
-      content: _isLoading 
-        ? const SizedBox(height: 100, child: Center(child: CircularProgressIndicator()))
-        : SingleChildScrollView(
-            child: Column(
+    return PremiumDialog(
+      title: 'Report a participant',
+      icon: Icons.flag_rounded,
+      content: _isLoading
+          ? const SizedBox(height: 100, child: MeetraLoadingView())
+          : Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                if (_members.isEmpty) const Text('No other members found.'),
-                if (_members.isNotEmpty) DropdownButtonFormField<UserModel>(
-                  decoration: const InputDecoration(labelText: 'Select Participant'),
-                  items: _members.map((m) => DropdownMenuItem(value: m, child: Text(m.name))).toList(),
-                  onChanged: (val) => setState(() => _selectedUser = val),
-                  value: _selectedUser,
-                ),
-                const SizedBox(height: 16),
+                if (_members.isEmpty)
+                  const Text('No other members found.')
+                else
+                  DropdownButtonFormField<UserModel>(
+                    initialValue: _selectedUser,
+                    decoration: const InputDecoration(labelText: 'Participant'),
+                    items: _members.map((m) => DropdownMenuItem(value: m, child: Text(m.name))).toList(),
+                    onChanged: (val) => setState(() => _selectedUser = val),
+                  ),
+                const SizedBox(height: 14),
                 TextField(
                   controller: _reasonCtrl,
-                  decoration: const InputDecoration(labelText: 'Reason for report', border: OutlineInputBorder()),
                   maxLines: 3,
+                  maxLength: 500,
+                  decoration: const InputDecoration(labelText: 'What happened?'),
                 ),
-                const SizedBox(height: 16),
                 Row(
                   children: [
+                    Icon(
+                      _evidence == null ? Icons.image_not_supported_outlined : Icons.check_circle_rounded,
+                      size: 18,
+                      color: _evidence == null ? AppTheme.textMuted : AppTheme.success,
+                    ),
+                    const SizedBox(width: 8),
                     Expanded(
-                      child: Text(_evidenceFile == null ? 'No evidence attached.' : 'Evidence attached.', style: const TextStyle(fontSize: 12)),
+                      child: Text(
+                        _evidence == null ? 'No screenshot attached' : 'Screenshot attached',
+                        style: const TextStyle(fontSize: 12),
+                      ),
                     ),
                     TextButton.icon(
-                      icon: const Icon(Icons.attach_file),
+                      icon: const Icon(Icons.attach_file_rounded),
                       label: const Text('Screenshot'),
                       onPressed: _pickImage,
                     ),
@@ -2632,13 +2095,15 @@ class _ReportParticipantDialogState extends ConsumerState<_ReportParticipantDial
                 ),
               ],
             ),
-          ),
       actions: [
         TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel')),
-        if (!_isLoading) ElevatedButton(
-          onPressed: _isSubmitting ? null : _submit,
-          child: _isSubmitting ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2)) : const Text('Submit'),
-        ),
+        const SizedBox(width: 8),
+        if (!_isLoading)
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(backgroundColor: AppTheme.danger),
+            onPressed: _isSubmitting ? null : _submit,
+            child: _isSubmitting ? const MeetraLoader.small() : const Text('Submit'),
+          ),
       ],
     );
   }
