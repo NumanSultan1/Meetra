@@ -242,6 +242,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         context: context,
         title: 'New join request',
         body: 'Someone wants to join $groupName',
+        icon: Icons.group_add_rounded,
         onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const GroupRequestsScreen())),
       );
     }

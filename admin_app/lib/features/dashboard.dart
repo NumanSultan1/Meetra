@@ -1035,11 +1035,11 @@ class _AdminDashboardState extends ConsumerState<AdminDashboard> {
                   icon: const Icon(Icons.upload_file),
                   label: const Text('Attach Evidence (Optional)'),
                   onPressed: () async {
-                    final result = await FilePicker.platform.pickFiles(type: FileType.image);
+                    final result = await FilePicker.platform.pickFiles(type: FileType.image, withData: true);
                     if (result != null && result.files.single.bytes != null) {
                       setDialogState(() => isUploading = true);
                       try {
-                        final url = await CloudinaryService.uploadFile(result.files.single.bytes!, result.files.single.name);
+                        final url = await CloudinaryService.uploadEvidence(result.files.single.bytes!, result.files.single.name);
                         setDialogState(() {
                           evidenceUrl = url;
                           isUploading = false;

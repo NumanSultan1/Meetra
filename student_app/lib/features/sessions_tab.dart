@@ -109,6 +109,7 @@ class _SessionsTabState extends ConsumerState<SessionsTab> {
         context: context,
         title: 'Study session reminder',
         body: bodyText,
+        icon: Icons.event_available_rounded,
         onTap: () => _onJoinMeetingPressed(context, session),
       );
     }
