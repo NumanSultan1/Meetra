@@ -144,7 +144,13 @@ class AdminService {
   }
 
   /// Suspend/Ban a user
-  Future<void> banUser(String userId, String banType, {String? reason, String? evidenceUrl}) async {
+  Future<void> banUser(
+    String userId,
+    String banType, {
+    String? reason,
+    String? evidenceUrl,
+    Duration temporaryDuration = const Duration(hours: 24),
+  }) async {
     final updateData = <String, dynamic>{
       'suspended': true,
       'banType': banType,
@@ -156,8 +162,10 @@ class AdminService {
     }
     
     if (banType == 'temporary') {
-      updateData['suspendedUntil'] =
-          DateTime.now().add(const Duration(days: 7)).toIso8601String();
+      // Matches the "Temp Ban (24h)" label in the dashboard (it used to be 7 days).
+      updateData['suspendedUntil'] = DateTime.now().add(temporaryDuration).toIso8601String();
+    } else {
+      updateData['suspendedUntil'] = FieldValue.delete();
     }
     
     await _db.collection('users').doc(userId).update(updateData);
@@ -180,6 +188,7 @@ class AdminService {
     await _db.collection('users').doc(userId).update({
       'suspended': false,
       'banType': FieldValue.delete(),
+      'banReason': FieldValue.delete(),
       'suspendedUntil': FieldValue.delete(),
     });
     await logAdminAction('UNBAN_USER', 'Unbanned user $userId');
@@ -224,27 +233,46 @@ class AdminService {
     await logAdminAction('DELETE_MESSAGE', 'Deleted message $messageId in chat $chatRoomId');
   }
 
-  /// Broadcast a message to all group chats
+  /// Broadcast a message to all group chats.
+  ///
+  /// Uses a server timestamp (an ISO string sorted in the wrong place next to
+  /// normal messages) and updates each chat's preview so members see it.
   Future<void> broadcastMessage(String text) async {
     final currentUser = FirebaseAuth.instance.currentUser;
     if (currentUser == null) return;
-    
-    final groups = await getGroups();
-    
-    final message = MessageModel(
-      id: '',
-      senderId: currentUser.uid,
-      receiverId: '', 
-      message: text,
-      timestamp: DateTime.now(),
-      deletedFor: [],
-    );
 
+    final groups = await getGroups();
+    var batch = _db.batch();
+    var ops = 0;
     for (final g in groups) {
-      final msg = message.copyWith(receiverId: g.id);
-      await _db.collection('chats').doc(g.id).collection('messages').add(msg.toMap());
+      final msgRef = _db.collection('chats').doc(g.id).collection('messages').doc();
+      batch.set(msgRef, {
+        'id': msgRef.id,
+        'senderId': currentUser.uid,
+        'receiverId': g.id,
+        'message': text,
+        'timestamp': FieldValue.serverTimestamp(),
+        'deletedFor': <String>[],
+      });
+      batch.set(
+        _db.collection('chats').doc(g.id),
+        {
+          'lastMessage': text,
+          'lastMessageTimestamp': FieldValue.serverTimestamp(),
+          'lastMessageSenderId': currentUser.uid,
+          'isGroup': true,
+        },
+        SetOptions(merge: true),
+      );
+      ops += 2;
+      if (ops >= 400) {
+        await batch.commit();
+        batch = _db.batch();
+        ops = 0;
+      }
     }
-    
+    if (ops > 0) await batch.commit();
+
     await logAdminAction('BROADCAST_MESSAGE', 'Broadcasted: $text');
   }
 

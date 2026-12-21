@@ -1,24 +1,24 @@
-// This is a basic Flutter widget test.
-//
-// To perform an interaction with a widget in your test, use the WidgetTester
-// utility in the flutter_test package. For example, you can send tap and scroll
-// gestures. You can also use WidgetTester to find child widgets in the widget
-// tree, read text, and verify that the values of widget properties are correct.
-
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:admin_app/main.dart';
+import 'package:admin_app/core/theme.dart';
 
+// The full app needs Firebase, so these tests cover the shared UI pieces
+// that work without it.
 void main() {
-  testWidgets('Admin app smoke test', (WidgetTester tester) async {
-    // Build our app and trigger a frame.
-    await tester.pumpWidget(
-      const ProviderScope(
-        child: StudyFinderAdminApp(),
-      ),
-    );
+  test('initials are built from first and last name', () {
+    expect(MeetraAvatar.initialsOf('Syed Numan Shah'), 'SS');
+    expect(MeetraAvatar.initialsOf('numan'), 'N');
+    expect(MeetraAvatar.initialsOf('   '), '?');
+  });
 
-    // Verify dashboard is shown
-    expect(find.byType(StudyFinderAdminApp), findsOneWidget);
+  testWidgets('loader and logo render', (tester) async {
+    await tester.pumpWidget(const MaterialApp(
+      home: Scaffold(
+        body: Column(children: [MeetraLoader(), MeetraLogoMark(size: 64)]),
+      ),
+    ));
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(find.byType(MeetraLoader), findsOneWidget);
+    expect(find.byType(MeetraLogoMark), findsOneWidget);
   });
 }

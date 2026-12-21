@@ -24,10 +24,10 @@ class StudyFinderAdminApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'StudyFinder - Admin Portal',
+      title: 'Meetra Admin',
       theme: AppTheme.lightTheme,
       darkTheme: AppTheme.darkTheme,
-      themeMode: ThemeMode.system,
+      themeMode: ThemeMode.dark,
       home: const AdminAuthGate(),
       debugShowCheckedModeBanner: false,
     );
@@ -63,7 +63,7 @@ class AdminAuthGate extends ConsumerWidget {
             }
           },
           loading: () => const Scaffold(
-            body: Center(child: CircularProgressIndicator()),
+            body: AuroraBackground(child: MeetraLoadingView(label: 'Checking admin access…')),
           ),
           error: (e, _) {
             Future.microtask(() {
@@ -76,7 +76,7 @@ class AdminAuthGate extends ConsumerWidget {
         );
       },
       loading: () => const Scaffold(
-        body: Center(child: CircularProgressIndicator()),
+        body: AuroraBackground(child: MeetraLoadingView()),
       ),
       error: (e, _) => Scaffold(
         body: Center(child: Text('Auth error: $e')),
