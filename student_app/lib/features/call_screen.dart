@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ui' show FontFeature;
 import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
@@ -87,9 +88,7 @@ class _CallScreenState extends State<CallScreen> with SingleTickerProviderStateM
       duration: const Duration(seconds: 2),
     );
     
-    if (!widget.isVideo) {
-      _pulseController.repeat();
-    }
+    _pulseController.repeat();
 
     _initializeCalling();
   }
@@ -168,10 +167,9 @@ class _CallScreenState extends State<CallScreen> with SingleTickerProviderStateM
           event.streams[0].getTracks().forEach((track) {
             track.enabled = true;
           });
-          setState(() {
-            _remoteStream = event.streams[0];
-            _remoteRenderer.srcObject = _remoteStream;
-          });
+          _remoteStream = event.streams[0];
+          _remoteRenderer.srcObject = _remoteStream;
+          if (mounted) setState(() {});
         }
       };
 
@@ -230,9 +228,8 @@ class _CallScreenState extends State<CallScreen> with SingleTickerProviderStateM
         _localStream = await navigator.mediaDevices.getUserMedia(fallbackConstraints);
       }
 
-      setState(() {
-        _localRenderer.srcObject = _localStream;
-      });
+      _localRenderer.srcObject = _localStream;
+      if (mounted) setState(() {});
 
       _localStream!.getTracks().forEach((track) {
         _peerConnection!.addTrack(track, _localStream!);
@@ -257,15 +254,9 @@ class _CallScreenState extends State<CallScreen> with SingleTickerProviderStateM
         await _createCall();
       }
     } else {
-      // Fallback fallback simulated delayed connection
-      _connectionTimer = Timer(const Duration(seconds: 3), () {
-        if (mounted) {
-          setState(() {
-            _isConnected = true;
-          });
-          _startTimer();
-        }
-      });
+      // Without a call document there is nobody on the other end; never fake
+      // a "connected" call.
+      _endCallLocally(message: 'Could not start the call. Please try again.');
     }
   }
 
@@ -321,11 +312,10 @@ class _CallScreenState extends State<CallScreen> with SingleTickerProviderStateM
     });
 
     _ringingTimeoutTimer = Timer(const Duration(seconds: 45), () async {
-      if (!_isConnected && mounted) {
-        await FirebaseFirestore.instance
-            .collection('calls')
-            .doc(widget.callId)
-            .update({'status': 'ended'});
+      if (!_isConnected && mounted && !_isCleanedUp) {
+        try {
+          await FirebaseFirestore.instance.collection('calls').doc(widget.callId).update({'status': 'ended'});
+        } catch (_) {}
         _endCallLocally(message: 'No answer');
       }
     });
@@ -454,17 +444,13 @@ class _CallScreenState extends State<CallScreen> with SingleTickerProviderStateM
       if (data != null) {
         final status = data['status'];
 
-        if (status == 'ringing' && !widget.isReceiver) {
-          setState(() {
-            _statusLabel = 'Ringing...';
-          });
+        if (status == 'ringing' && !widget.isReceiver && mounted) {
+          setState(() => _statusLabel = 'Ringing…');
         }
-        
+
         if (status == 'connected' && !_isConnected) {
           _ringTonePlayer.stop();
-          setState(() {
-            _isConnected = true;
-          });
+          if (mounted) setState(() => _isConnected = true);
           _startTimer();
         } else if (status == 'rejected') {
           _endCallLocally(message: 'Call declined');
@@ -509,6 +495,7 @@ class _CallScreenState extends State<CallScreen> with SingleTickerProviderStateM
   }
 
   Future<void> _hangUp() async {
+    if (_isCleanedUp) return;
     if (widget.callId != null) {
       try {
         final doc = await FirebaseFirestore.instance.collection('calls').doc(widget.callId).get();
@@ -526,16 +513,17 @@ class _CallScreenState extends State<CallScreen> with SingleTickerProviderStateM
   }
 
   void _endCallLocally({String? message}) {
+    // Can be reached twice (our own hang-up + the 'ended' snapshot). Popping
+    // twice would close the chat screen underneath, so only run once.
+    if (_isCleanedUp) return;
     if (!widget.isReceiver && !_hasLoggedCallHistory) {
       _hasLoggedCallHistory = true;
       _writeCallHistory();
     }
     _cleanupCalling();
     if (mounted) {
-      if (message != null) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
-      }
-      Navigator.of(context).pop();
+      if (message != null) showMeetraSnack(context, message);
+      Navigator.of(context).maybePop();
     }
   }
 
@@ -568,9 +556,10 @@ class _CallScreenState extends State<CallScreen> with SingleTickerProviderStateM
       await docRef.set({
         'id': docRef.id,
         'senderId': currentUserId,
-        'receiverId': widget.receiverId,
+        'receiverId': chatRoomId,
         'message': messageText,
         'timestamp': FieldValue.serverTimestamp(),
+        'deletedFor': <String>[],
       });
     } catch (e) {
       debugPrint('Failed to log call history to chat: $e');
@@ -668,6 +657,7 @@ class _CallScreenState extends State<CallScreen> with SingleTickerProviderStateM
 
   @override
   Widget build(BuildContext context) {
+    final showRemoteVideo = widget.isVideo && _remoteStream != null;
     return PopScope(
       canPop: false,
       onPopInvokedWithResult: (didPop, result) {
@@ -675,170 +665,113 @@ class _CallScreenState extends State<CallScreen> with SingleTickerProviderStateM
         _hangUp();
       },
       child: Scaffold(
-        backgroundColor: const Color(0xFF0F172A),
+        backgroundColor: AppTheme.ink,
         body: Stack(
-        children: [
-          if (widget.isVideo && _isCameraOn)
-            _buildVideoBackground()
-          else
-            _buildVoiceBackground(),
-
-          if (widget.isVideo && _isCameraOn)
-            Positioned(
-              top: 50,
-              right: 20,
-              child: _buildLocalPipView(),
+          children: [
+            // Remote video stays visible even if *your* camera is off.
+            Positioned.fill(
+              child: AnimatedSwitcher(
+                duration: AppTheme.slow,
+                child: showRemoteVideo
+                    ? RTCVideoView(
+                        key: const ValueKey('remote'),
+                        _remoteRenderer,
+                        objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
+                      )
+                    : AuroraBackground(
+                        key: const ValueKey('aurora'),
+                        intensity: 1.3,
+                        child: Center(child: _buildAvatarStage()),
+                      ),
+              ),
             ),
-
-          Positioned(
-            top: widget.isVideo ? 60 : 120,
-            left: 20,
-            right: 20,
-            child: _buildHeaderView(),
-          ),
-
-          Positioned(
-            bottom: 40,
-            left: 20,
-            right: 20,
-            child: _buildControlsBar(),
-          ),
-        ],
-      ),
-    ));
-  }
-
-  Widget _buildVideoBackground() {
-    if (_remoteStream == null) {
-      return Container(
-        width: double.infinity,
-        height: double.infinity,
-        decoration: const BoxDecoration(
-          gradient: LinearGradient(
-            colors: [Color(0xFF1E293B), Color(0xFF0F172A)],
-            begin: Alignment.topCenter,
-            end: Alignment.bottomCenter,
-          ),
-        ),
-        child: Center(
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Container(
-                width: 140,
-                height: 140,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  border: Border.all(color: AppTheme.secondaryTeal, width: 3),
-                  boxShadow: [
-                    BoxShadow(
-                      color: AppTheme.secondaryTeal.withValues(alpha: 0.3),
-                      blurRadius: 32,
-                      spreadRadius: 8,
-                    )
-                  ],
-                ),
-                child: CircleAvatar(
-                  radius: 66,
-                  backgroundColor: AppTheme.primaryBlue.withValues(alpha: 0.2),
-                  child: Text(
-                    widget.receiverName[0].toUpperCase(),
-                    style: const TextStyle(fontSize: 48, fontWeight: FontWeight.bold, color: Colors.white),
+            // Soft gradient so text stays readable over video.
+            const Positioned.fill(
+              child: IgnorePointer(
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: [Color(0x99070A1A), Color(0x00070A1A), Color(0x00070A1A), Color(0xCC070A1A)],
+                      stops: [0, 0.25, 0.6, 1],
+                    ),
                   ),
                 ),
               ),
-              const SizedBox(height: 24),
-              Text(
-                'Waiting for ${widget.receiverName}\'s video...',
-                style: const TextStyle(color: Colors.white70, fontSize: 14, letterSpacing: 0.5),
+            ),
+            SafeArea(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(20, 16, 20, 0),
+                child: Align(alignment: Alignment.topCenter, child: _buildHeaderView()),
               ),
-            ],
-          ),
+            ),
+            if (widget.isVideo)
+              Positioned(
+                top: MediaQuery.of(context).padding.top + 110,
+                right: 16,
+                child: AnimatedScale(
+                  scale: _isCameraOn ? 1 : 0,
+                  duration: AppTheme.medium,
+                  curve: Curves.easeOutBack,
+                  child: _buildLocalPipView(),
+                ),
+              ),
+            Positioned(
+              bottom: 0,
+              left: 0,
+              right: 0,
+              child: SafeArea(
+                top: false,
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 20),
+                  child: FadeSlideIn(beginOffset: const Offset(0, 60), child: _buildControlsBar()),
+                ),
+              ),
+            ),
+          ],
         ),
-      );
-    }
-
-    return RTCVideoView(
-      _remoteRenderer,
-      objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
+      ),
     );
   }
 
-  Widget _buildVoiceBackground() {
-    return Center(
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          Stack(
-            alignment: Alignment.center,
-            children: [
-              AnimatedBuilder(
+  Widget _buildAvatarStage() {
+    final name = widget.receiverName.trim().isEmpty ? 'Student' : widget.receiverName;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        _isConnected
+            ? AnimatedBuilder(
                 animation: _pulseController,
-                builder: (context, child) {
-                  return Container(
-                    width: 150 + (100 * _pulseController.value),
-                    height: 150 + (100 * _pulseController.value),
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: AppTheme.primaryBlue.withValues(
-                        alpha: 0.15 * (1.0 - _pulseController.value),
-                      ),
-                    ),
-                  );
-                },
-              ),
-              AnimatedBuilder(
-                animation: _pulseController,
-                builder: (context, child) {
-                  return Container(
-                    width: 120 + (60 * _pulseController.value),
-                    height: 120 + (60 * _pulseController.value),
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: AppTheme.secondaryTeal.withValues(
-                        alpha: 0.25 * (1.0 - _pulseController.value),
-                      ),
-                    ),
-                  );
-                },
-              ),
-              Container(
-                width: 140,
-                height: 140,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  border: Border.all(color: Colors.white24, width: 2),
+                builder: (context, child) => Transform.scale(
+                  scale: 1 + 0.04 * (1 - (2 * _pulseController.value - 1).abs()),
+                  child: child,
                 ),
-                child: CircleAvatar(
-                  radius: 70,
-                  backgroundColor: AppTheme.primaryBlue,
-                  child: Text(
-                    widget.receiverName[0].toUpperCase(),
-                    style: const TextStyle(fontSize: 54, fontWeight: FontWeight.bold, color: Colors.white),
-                  ),
-                ),
-              ),
-            ],
-          ),
+                child: MeetraAvatar(name: name, radius: 72, ring: true),
+              )
+            : PulseRings(size: 260, child: MeetraAvatar(name: name, radius: 72, ring: true)),
+        if (widget.isVideo && _isConnected) ...[
+          const SizedBox(height: 20),
+          Text("Waiting for $name's video…", style: const TextStyle(color: AppTheme.textMuted)),
         ],
-      ),
+      ],
     );
   }
 
   Widget _buildLocalPipView() {
     return Container(
-      width: 100,
-      height: 150,
+      width: 108,
+      height: 156,
       decoration: BoxDecoration(
-        color: Colors.black87,
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: Colors.white30, width: 1.5),
-        boxShadow: const [BoxShadow(color: Colors.black54, blurRadius: 10, offset: Offset(2, 4))],
+        color: Colors.black,
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(color: Colors.white.withValues(alpha: 0.3), width: 1.5),
+        boxShadow: const [BoxShadow(color: Colors.black54, blurRadius: 16, offset: Offset(0, 6))],
       ),
       child: ClipRRect(
-        borderRadius: BorderRadius.circular(14),
+        borderRadius: BorderRadius.circular(18),
         child: _localStream == null
-            ? const Center(child: CircularProgressIndicator())
+            ? const Center(child: MeetraLoader(size: 28))
             : RTCVideoView(
                 _localRenderer,
                 mirror: _isFrontCamera,
@@ -849,116 +782,129 @@ class _CallScreenState extends State<CallScreen> with SingleTickerProviderStateM
   }
 
   Widget _buildHeaderView() {
+    final text = Theme.of(context).textTheme;
     return Column(
+      mainAxisSize: MainAxisSize.min,
       children: [
-        if (widget.isVideo)
-          const Row(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Icon(Icons.videocam, color: Colors.white54, size: 20),
-              SizedBox(width: 6),
-              Text(
-                'STUDYSYNC VIDEO CALL',
-                style: TextStyle(color: Colors.white54, fontSize: 11, fontWeight: FontWeight.bold, letterSpacing: 1.5),
-              ),
-            ],
-          )
-        else
-          const Row(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Icon(Icons.phone, color: Colors.white54, size: 18),
-              SizedBox(width: 6),
-              Text(
-                'STUDYSYNC VOICE CALL',
-                style: TextStyle(color: Colors.white54, fontSize: 11, fontWeight: FontWeight.bold, letterSpacing: 1.5),
-              ),
-            ],
-          ),
-        const SizedBox(height: 16),
+        TagChip(
+          label: widget.isVideo ? 'MEETRA VIDEO CALL' : 'MEETRA VOICE CALL',
+          icon: widget.isVideo ? Icons.videocam_rounded : Icons.call_rounded,
+          color: Colors.white,
+        ),
+        const SizedBox(height: 14),
         Text(
           widget.receiverName,
-          style: const TextStyle(color: Colors.white, fontSize: 28, fontWeight: FontWeight.bold),
+          style: text.headlineMedium?.copyWith(color: Colors.white),
           textAlign: TextAlign.center,
         ),
-        const SizedBox(height: 8),
-        Text(
-          _isConnected ? _formatDuration(_secondsElapsed) : _statusLabel,
-          style: TextStyle(
-            color: _isConnected ? AppTheme.secondaryTeal : Colors.white60,
-            fontSize: 16,
-            fontWeight: FontWeight.bold,
+        const SizedBox(height: 6),
+        AnimatedSwitcher(
+          duration: AppTheme.medium,
+          child: Row(
+            key: ValueKey(_isConnected),
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (_isConnected) ...[
+                Container(
+                  width: 8,
+                  height: 8,
+                  decoration: const BoxDecoration(shape: BoxShape.circle, color: AppTheme.success),
+                ),
+                const SizedBox(width: 8),
+              ],
+              Text(
+                _isConnected ? _formatDuration(_secondsElapsed) : _statusLabel,
+                style: TextStyle(
+                  color: _isConnected ? AppTheme.success : AppTheme.textMuted,
+                  fontSize: 16,
+                  fontWeight: FontWeight.w700,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+              ),
+            ],
           ),
         ),
       ],
     );
   }
 
-  Widget _buildControlsBar() {
-    return Container(
-      padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 24),
-      decoration: BoxDecoration(
-        color: const Color(0xFF1E293B).withValues(alpha: 0.9),
-        borderRadius: BorderRadius.circular(30),
-        border: Border.all(color: Colors.white.withValues(alpha: 0.08)),
+  Widget _controlButton({
+    required IconData icon,
+    required String tooltip,
+    required VoidCallback onTap,
+    bool active = false,
+    Color activeColor = Colors.white,
+  }) {
+    return Tooltip(
+      message: tooltip,
+      child: PressableScale(
+        onTap: onTap,
+        pressedScale: 0.88,
+        child: AnimatedContainer(
+          duration: AppTheme.fast,
+          width: 56,
+          height: 56,
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            color: active ? activeColor : Colors.white.withValues(alpha: 0.1),
+            border: Border.all(color: Colors.white.withValues(alpha: 0.15)),
+          ),
+          child: Icon(icon, color: active ? AppTheme.ink : Colors.white, size: 24),
+        ),
       ),
+    );
+  }
+
+  Widget _buildControlsBar() {
+    return GlassCard(
+      padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 12),
+      borderRadius: 36,
+      blur: 24,
       child: Row(
         mainAxisAlignment: MainAxisAlignment.spaceEvenly,
         children: [
-          IconButton(
-            icon: Icon(
-              _isSpeakerOn ? Icons.volume_up : Icons.volume_off,
-              color: _isSpeakerOn ? AppTheme.secondaryTeal : Colors.white70,
-              size: 26,
-            ),
-            onPressed: _toggleSpeaker,
-            tooltip: 'Speaker',
+          _controlButton(
+            icon: _isSpeakerOn ? Icons.volume_up_rounded : Icons.hearing_rounded,
+            tooltip: _isSpeakerOn ? 'Speaker on' : 'Earpiece',
+            active: _isSpeakerOn,
+            onTap: _toggleSpeaker,
           ),
-
           if (widget.isVideo)
-            IconButton(
-              icon: Icon(
-                _isCameraOn ? Icons.videocam : Icons.videocam_off,
-                color: _isCameraOn ? AppTheme.secondaryTeal : Colors.white70,
-                size: 26,
-              ),
-              onPressed: _toggleCamera,
-              tooltip: 'Camera Toggle',
+            _controlButton(
+              icon: _isCameraOn ? Icons.videocam_rounded : Icons.videocam_off_rounded,
+              tooltip: _isCameraOn ? 'Turn camera off' : 'Turn camera on',
+              active: !_isCameraOn,
+              activeColor: AppTheme.warning,
+              onTap: _toggleCamera,
             ),
-
-          IconButton(
-            icon: Icon(
-              _isMuted ? Icons.mic_off : Icons.mic,
-              color: _isMuted ? Colors.redAccent : Colors.white70,
-              size: 26,
-            ),
-            onPressed: _toggleMute,
-            tooltip: 'Mute',
+          _controlButton(
+            icon: _isMuted ? Icons.mic_off_rounded : Icons.mic_rounded,
+            tooltip: _isMuted ? 'Unmute' : 'Mute',
+            active: _isMuted,
+            activeColor: AppTheme.warning,
+            onTap: _toggleMute,
           ),
-
           if (widget.isVideo && _isCameraOn)
-            IconButton(
-              icon: const Icon(
-                Icons.flip_camera_ios_outlined,
-                color: Colors.white70,
-                size: 26,
+            _controlButton(
+              icon: Icons.cameraswitch_rounded,
+              tooltip: 'Switch camera',
+              onTap: _flipCamera,
+            ),
+          Tooltip(
+            message: 'End call',
+            child: PressableScale(
+              onTap: _hangUp,
+              pressedScale: 0.88,
+              child: Container(
+                width: 64,
+                height: 64,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  gradient: const LinearGradient(colors: [Color(0xFFFB7185), Color(0xFFE11D48)]),
+                  boxShadow: [BoxShadow(color: AppTheme.danger.withValues(alpha: 0.6), blurRadius: 20)],
+                ),
+                child: const Icon(Icons.call_end_rounded, color: Colors.white, size: 30),
               ),
-              onPressed: _flipCamera,
-              tooltip: 'Switch Camera',
-            ),
-
-          Container(
-            decoration: const BoxDecoration(
-              shape: BoxShape.circle,
-              color: Colors.redAccent,
-              boxShadow: [
-                BoxShadow(color: Colors.redAccent, blurRadius: 16, spreadRadius: 1)
-              ],
-            ),
-            child: IconButton(
-              icon: const Icon(Icons.call_end, color: Colors.white, size: 28),
-              onPressed: _hangUp,
-              tooltip: 'End Call',
             ),
           ),
         ],

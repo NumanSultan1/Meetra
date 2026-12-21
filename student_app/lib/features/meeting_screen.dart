@@ -41,6 +41,20 @@ class _MeetingScreenState extends ConsumerState<MeetingScreen> {
   final Map<String, RTCVideoRenderer> _remoteRenderers = {};
   final Map<String, List<RTCIceCandidate>> _remoteCandidatesQueues = {};
   final Map<String, bool> _remoteDescriptionsSet = {};
+  // Firestore listeners per peer, so they can be cancelled when a peer leaves
+  // (they used to leak and keep adding candidates to closed connections).
+  final Map<String, List<StreamSubscription>> _peerSubs = {};
+  bool _cleanedUp = false;
+
+  void _trackSub(String peerId, StreamSubscription sub) {
+    (_peerSubs[peerId] ??= []).add(sub);
+  }
+
+  void _cancelPeerSubs(String peerId) {
+    for (final sub in _peerSubs.remove(peerId) ?? const <StreamSubscription>[]) {
+      sub.cancel();
+    }
+  }
 
   // Configure STUN/TURN servers for peer connections
   final Map<String, dynamic> _iceConfiguration = {
@@ -79,7 +93,7 @@ class _MeetingScreenState extends ConsumerState<MeetingScreen> {
 
     final currentUserId =
         ref.read(authRepositoryProvider).currentUser?.id ?? '';
-    final currentUser = ref.read(authRepositoryProvider).currentUser;
+    final currentUser = ref.read(currentUserProvider);
 
     // Check if meeting is already terminated
     try {
@@ -87,15 +101,7 @@ class _MeetingScreenState extends ConsumerState<MeetingScreen> {
       if (docSnap.exists) {
         final data = docSnap.data() as Map<String, dynamic>?;
         if (data != null && data['isTerminated'] == true) {
-          if (mounted) {
-            Navigator.of(context).pop();
-            ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(
-                content: Text('This meeting has been terminated by the admin.'),
-                backgroundColor: Colors.redAccent,
-              ),
-            );
-          }
+          _exitWithMessage('The host has ended this meeting.');
           return;
         }
       }
@@ -147,6 +153,7 @@ class _MeetingScreenState extends ConsumerState<MeetingScreen> {
     // Await _startLocalStream() so _localStream is ready when peer connections are created.
     await _localRenderer.initialize();
     await _startLocalStream();
+    if (_cleanedUp) return; // user left while we were starting
 
     // 2. Set/Merge main meeting document
     await _meetingRef.set({
@@ -164,6 +171,11 @@ class _MeetingScreenState extends ConsumerState<MeetingScreen> {
       'joinedAt': FieldValue.serverTimestamp(),
       'isKicked': false,
     });
+
+    if (_cleanedUp) {
+      _participantRef.delete().catchError((_) {});
+      return;
+    }
 
     // 4. Listen to meeting state changes
     _meetingSub = _meetingRef.snapshots().listen((snap) {
@@ -207,18 +219,12 @@ class _MeetingScreenState extends ConsumerState<MeetingScreen> {
         .orderBy('joinedAt', descending: false)
         .snapshots()
         .listen((snapshot) async {
-          final list = snapshot.docs.map((d) => d.data()).where((data) {
-            final userId = (data['userId'] as String? ?? '').toLowerCase();
-            final name = (data['name'] as String? ?? '').toLowerCase();
-            final isKicked = data['isKicked'] == true;
-            final isMock =
-                userId.startsWith('mock') ||
-                userId == 'rahul' ||
-                userId == 'priya' ||
-                name.contains('rahul') ||
-                name.contains('priya');
-            return !isKicked && !isMock;
-          }).toList();
+          // (The old code also hid anyone named "Rahul" or "Priya" — leftover
+          // mock filtering that made real students invisible.)
+          final list = snapshot.docs
+              .map((d) => d.data())
+              .where((data) => data['isKicked'] != true && (data['userId'] as String? ?? '').isNotEmpty)
+              .toList();
 
           if (mounted) {
             setState(() {
@@ -247,208 +253,170 @@ class _MeetingScreenState extends ConsumerState<MeetingScreen> {
     if (_peerConnections.containsKey(otherUserId)) return;
     _peerConnections[otherUserId] = null; // Mark as initializing
 
-    final currentUserId =
-        ref.read(authRepositoryProvider).currentUser?.id ?? '';
+    final currentUserId = ref.read(currentUserIdProvider);
+    // Deterministic roles: the larger uid makes the offer.
     final isCaller = currentUserId.compareTo(otherUserId) > 0;
+    final pcDocId = isCaller ? '${currentUserId}_$otherUserId' : '${otherUserId}_$currentUserId';
+    final pcDoc = _meetingRef.collection('peer_connections').doc(pcDocId);
 
     try {
-      // Ensure local stream is ready before creating peer connection.
-      if (_localStream == null) {
-        await _startLocalStream();
-      }
+      if (_localStream == null) await _startLocalStream();
 
       _remoteDescriptionsSet[otherUserId] = false;
       _remoteCandidatesQueues[otherUserId] = [];
 
       final pc = await createPeerConnection(_iceConfiguration);
+      if (_cleanedUp || !_peerConnections.containsKey(otherUserId)) {
+        await pc.close();
+        return;
+      }
       _peerConnections[otherUserId] = pc;
 
-      // Local stream is ready
-      for (final track in _localStream!.getTracks()) {
-        await pc.addTrack(track, _localStream!);
+      final local = _localStream;
+      if (local != null) {
+        for (final track in local.getTracks()) {
+          await pc.addTrack(track, local);
+        }
       }
 
       pc.onIceCandidate = (candidate) {
-        final pcDocId = isCaller
-            ? '${currentUserId}_$otherUserId'
-            : '${otherUserId}_$currentUserId';
-        final pcDoc = _meetingRef.collection('peer_connections').doc(pcDocId);
-        pcDoc
-            .collection(isCaller ? 'callerCandidates' : 'receiverCandidates')
-            .add(candidate.toMap());
+        if (candidate.candidate == null) return;
+        pcDoc.collection(isCaller ? 'callerCandidates' : 'receiverCandidates').add(candidate.toMap());
       };
 
       pc.onTrack = (event) async {
-        if (event.streams.isNotEmpty) {
-          final stream = event.streams[0];
-          _remoteStreams[otherUserId] = stream;
-
-          final renderer = RTCVideoRenderer();
+        if (event.streams.isEmpty) return;
+        final stream = event.streams[0];
+        _remoteStreams[otherUserId] = stream;
+        // onTrack fires once per track (audio + video): reuse one renderer.
+        var renderer = _remoteRenderers[otherUserId];
+        if (renderer == null) {
+          renderer = RTCVideoRenderer();
           await renderer.initialize();
-          renderer.srcObject = stream;
-
-          if (mounted) {
-            setState(() {
-              _remoteRenderers[otherUserId] = renderer;
-            });
+          if (_cleanedUp || !_peerConnections.containsKey(otherUserId)) {
+            await renderer.dispose();
+            return;
           }
+          _remoteRenderers[otherUserId] = renderer;
         }
+        renderer.srcObject = stream;
+        if (mounted) setState(() {});
       };
 
-      final pcDocId = isCaller
-          ? '${currentUserId}_$otherUserId'
-          : '${otherUserId}_$currentUserId';
-      final pcDoc = _meetingRef.collection('peer_connections').doc(pcDocId);
+      Future<void> addRemoteCandidate(Map<String, dynamic> map) async {
+        final c = RTCIceCandidate(map['candidate'], map['sdpMid'], map['sdpMLineIndex']);
+        if (_remoteDescriptionsSet[otherUserId] == true) {
+          try {
+            await pc.addCandidate(c);
+          } catch (e) {
+            debugPrint('Error adding remote candidate: $e');
+          }
+        } else {
+          _remoteCandidatesQueues[otherUserId]?.add(c);
+        }
+      }
+
+      Future<void> flushQueue() async {
+        final queue = List<RTCIceCandidate>.from(_remoteCandidatesQueues[otherUserId] ?? const []);
+        _remoteCandidatesQueues[otherUserId]?.clear();
+        for (final c in queue) {
+          try {
+            await pc.addCandidate(c);
+          } catch (e) {
+            debugPrint('Error adding queued remote candidate: $e');
+          }
+        }
+      }
+
+      void listenForCandidates(String collection) {
+        _trackSub(
+          otherUserId,
+          pcDoc.collection(collection).snapshots().listen((snap) {
+            for (final change in snap.docChanges) {
+              if (change.type == DocumentChangeType.added) {
+                final map = change.doc.data();
+                if (map != null) addRemoteCandidate(map);
+              }
+            }
+          }, onError: (Object e) => debugPrint('Candidate listener error: $e')),
+        );
+      }
 
       if (isCaller) {
+        // Clear leftovers from an earlier session between the same two people,
+        // otherwise a stale answer/candidates would be applied to this offer.
+        for (final col in ['callerCandidates', 'receiverCandidates']) {
+          final old = await pcDoc.collection(col).get();
+          for (final d in old.docs) {
+            await d.reference.delete();
+          }
+        }
+        final offerId = '${DateTime.now().microsecondsSinceEpoch}';
         final offer = await pc.createOffer();
         await pc.setLocalDescription(offer);
         await pcDoc.set({
           'offer': {'sdp': offer.sdp, 'type': offer.type},
+          'offerId': offerId,
           'callerId': currentUserId,
           'receiverId': otherUserId,
-        }, SetOptions(merge: true));
+        }); // no merge: wipes any old 'answer'
 
-        bool answerProcessed = false;
-        pcDoc.snapshots().listen((snap) async {
-          if (!snap.exists) return;
-          final data = snap.data();
-          if (data != null && data['answer'] != null && !answerProcessed) {
+        var answerProcessed = false;
+        _trackSub(
+          otherUserId,
+          pcDoc.snapshots().listen((snap) async {
+            final data = snap.data();
+            if (data == null || answerProcessed || data['answer'] == null) return;
+            if (data['answerFor'] != offerId) return; // answer to an older offer
             answerProcessed = true;
-            final answerMap = data['answer'] as Map<String, dynamic>;
-            final answer = RTCSessionDescription(
-              answerMap['sdp'],
-              answerMap['type'],
-            );
-            await pc.setRemoteDescription(answer);
-
+            final answerMap = Map<String, dynamic>.from(data['answer'] as Map);
+            await pc.setRemoteDescription(RTCSessionDescription(answerMap['sdp'], answerMap['type']));
             _remoteDescriptionsSet[otherUserId] = true;
-            final queue = _remoteCandidatesQueues[otherUserId] ?? [];
-            for (final candidate in queue) {
-              try {
-                await pc.addCandidate(candidate);
-              } catch (e) {
-                debugPrint('Error adding queued remote candidate: $e');
-              }
-            }
-            _remoteCandidatesQueues[otherUserId]?.clear();
-
-            final candidatesCol = pcDoc.collection('receiverCandidates');
-            final candSnap = await candidatesCol.get();
-            for (final d in candSnap.docs) {
-              final map = d.data();
-              final c = RTCIceCandidate(
-                map['candidate'],
-                map['sdpMid'],
-                map['sdpMLineIndex'],
-              );
-              if (_remoteDescriptionsSet[otherUserId] == true) {
-                await pc.addCandidate(c);
-              } else {
-                _remoteCandidatesQueues[otherUserId]?.add(c);
-              }
-            }
-
-            candidatesCol.snapshots().listen((snap) async {
-              for (final change in snap.docChanges) {
-                if (change.type == DocumentChangeType.added) {
-                  final map = change.doc.data();
-                  if (map != null) {
-                    final c = RTCIceCandidate(
-                      map['candidate'],
-                      map['sdpMid'],
-                      map['sdpMLineIndex'],
-                    );
-                    if (_remoteDescriptionsSet[otherUserId] == true) {
-                      await pc.addCandidate(c);
-                    } else {
-                      _remoteCandidatesQueues[otherUserId]?.add(c);
-                    }
-                  }
-                }
-              }
-            });
-          }
-        });
+            await flushQueue();
+            listenForCandidates('receiverCandidates');
+          }, onError: (Object e) => debugPrint('Offer doc listener error: $e')),
+        );
       } else {
-        bool offerProcessed = false;
-        pcDoc.snapshots().listen((snap) async {
-          if (!snap.exists) return;
-          final data = snap.data();
-          if (data != null && data['offer'] != null && !offerProcessed) {
-            offerProcessed = true;
-            final offerMap = data['offer'] as Map<String, dynamic>;
-            final offer = RTCSessionDescription(
-              offerMap['sdp'],
-              offerMap['type'],
-            );
-            await pc.setRemoteDescription(offer);
-
+        String? answeredOfferId;
+        var candidatesListening = false;
+        _trackSub(
+          otherUserId,
+          pcDoc.snapshots().listen((snap) async {
+            final data = snap.data();
+            if (data == null || data['offer'] == null) return;
+            final offerId = data['offerId']?.toString() ?? 'legacy';
+            if (offerId == answeredOfferId) return;
+            answeredOfferId = offerId;
+            final offerMap = Map<String, dynamic>.from(data['offer'] as Map);
+            await pc.setRemoteDescription(RTCSessionDescription(offerMap['sdp'], offerMap['type']));
             final answer = await pc.createAnswer();
             await pc.setLocalDescription(answer);
             await pcDoc.update({
               'answer': {'sdp': answer.sdp, 'type': answer.type},
+              'answerFor': offerId,
             });
-
             _remoteDescriptionsSet[otherUserId] = true;
-            final queue = _remoteCandidatesQueues[otherUserId] ?? [];
-            for (final candidate in queue) {
-              try {
-                await pc.addCandidate(candidate);
-              } catch (e) {
-                debugPrint('Error adding queued remote candidate: $e');
-              }
+            await flushQueue();
+            if (!candidatesListening) {
+              candidatesListening = true;
+              listenForCandidates('callerCandidates');
             }
-            _remoteCandidatesQueues[otherUserId]?.clear();
-
-            final candidatesCol = pcDoc.collection('callerCandidates');
-            final candSnap = await candidatesCol.get();
-            for (final d in candSnap.docs) {
-              final map = d.data();
-              final c = RTCIceCandidate(
-                map['candidate'],
-                map['sdpMid'],
-                map['sdpMLineIndex'],
-              );
-              if (_remoteDescriptionsSet[otherUserId] == true) {
-                await pc.addCandidate(c);
-              } else {
-                _remoteCandidatesQueues[otherUserId]?.add(c);
-              }
-            }
-
-            candidatesCol.snapshots().listen((snap) async {
-              for (final change in snap.docChanges) {
-                if (change.type == DocumentChangeType.added) {
-                  final map = change.doc.data();
-                  if (map != null) {
-                    final c = RTCIceCandidate(
-                      map['candidate'],
-                      map['sdpMid'],
-                      map['sdpMLineIndex'],
-                    );
-                    if (_remoteDescriptionsSet[otherUserId] == true) {
-                      await pc.addCandidate(c);
-                    } else {
-                      _remoteCandidatesQueues[otherUserId]?.add(c);
-                    }
-                  }
-                }
-              }
-            });
-          }
-        });
+          }, onError: (Object e) => debugPrint('Answer doc listener error: $e')),
+        );
       }
     } catch (e) {
       debugPrint('Error starting peer connection: $e');
-      // Remove the null placeholder so it can be retried
-      _peerConnections.remove(otherUserId);
+      // Remove the placeholder so it can be retried on the next snapshot.
+      _cancelPeerSubs(otherUserId);
+      final pc = _peerConnections.remove(otherUserId);
+      pc?.close();
       _remoteCandidatesQueues.remove(otherUserId);
       _remoteDescriptionsSet.remove(otherUserId);
     }
   }
 
   void _removeParticipantConnection(String userId) {
+    _cancelPeerSubs(userId);
     final pc = _peerConnections.remove(userId);
     pc?.close();
     _remoteStreams.remove(userId)?.dispose();
@@ -536,32 +504,29 @@ class _MeetingScreenState extends ConsumerState<MeetingScreen> {
     }
   }
 
+  @override
+  void dispose() {
+    // Covers leaving by any route (system back, app switch, kicked…).
+    _cleanup();
+    super.dispose();
+  }
+
+  void _exitWithMessage(String message) {
+    final wasCleanedUp = _cleanedUp;
+    _cleanup();
+    if (!mounted || wasCleanedUp) return;
+    showMeetraSnack(context, message, type: SnackType.warning);
+    Navigator.of(context).pop();
+  }
+
   void _handleKicked() {
     if (_isKicked) return;
     _isKicked = true;
-    _cleanup();
-    if (mounted) {
-      Navigator.of(context).pop();
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('You have been removed from the session by the admin.'),
-          backgroundColor: Colors.redAccent,
-        ),
-      );
-    }
+    _exitWithMessage('The host removed you from this session.');
   }
 
   void _handleMeetingTerminated() {
-    _cleanup();
-    if (mounted) {
-      Navigator.of(context).pop();
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('The admin has terminated this meeting.'),
-          backgroundColor: Colors.redAccent,
-        ),
-      );
-    }
+    _exitWithMessage('The host has ended this meeting.');
   }
 
   void _leaveMeeting() {
@@ -615,17 +580,27 @@ class _MeetingScreenState extends ConsumerState<MeetingScreen> {
   }
 
   void _justLeave() {
-    _cleanup();
-    Navigator.of(context).pop();
-  }
-
-  Future<void> _terminateMeeting() async {
-    await _meetingRef.update({'isTerminated': true});
+    if (_cleanedUp) return;
     _cleanup();
     if (mounted) Navigator.of(context).pop();
   }
 
+  Future<void> _terminateMeeting() async {
+    try {
+      await _meetingRef.update({'isTerminated': true});
+    } catch (e) {
+      if (mounted) showMeetraSnack(context, 'Could not end the meeting: $e', type: SnackType.error);
+      return;
+    }
+    _justLeave();
+  }
+
   void _cleanup() {
+    if (_cleanedUp) return;
+    _cleanedUp = true;
+    for (final id in _peerSubs.keys.toList()) {
+      _cancelPeerSubs(id);
+    }
     _meetingSub?.cancel();
     _participantSub?.cancel();
     _participantsSub?.cancel();
@@ -876,17 +851,18 @@ class _MeetingScreenState extends ConsumerState<MeetingScreen> {
   Widget _buildVideoCell(Map<String, dynamic> p, bool isLocal) {
     final cameraOn = p['cameraOn'] == true;
     final micOn = p['micOn'] == true;
-    final name = p['name'] ?? 'Student';
+    final String name = (p['name'] as String?)?.trim().isNotEmpty == true ? p['name'] as String : 'Student';
 
-    return Container(
+    return AnimatedContainer(
+      duration: AppTheme.medium,
       decoration: BoxDecoration(
-        color: const Color(0xFF1E293B),
-        borderRadius: BorderRadius.circular(16),
+        color: Colors.white.withValues(alpha: 0.06),
+        borderRadius: BorderRadius.circular(22),
         border: Border.all(
           color: micOn
-              ? AppTheme.secondaryTeal.withValues(alpha: 0.6)
-              : Colors.white12,
-          width: micOn ? 3.0 : 1.0,
+              ? AppTheme.secondaryTeal.withValues(alpha: 0.7)
+              : Colors.white.withValues(alpha: 0.12),
+          width: micOn ? 2.5 : 1.0,
         ),
         boxShadow: micOn
             ? [
@@ -899,7 +875,7 @@ class _MeetingScreenState extends ConsumerState<MeetingScreen> {
             : [],
       ),
       child: ClipRRect(
-        borderRadius: BorderRadius.circular(16),
+        borderRadius: BorderRadius.circular(21),
         child: Stack(
           children: [
             if (cameraOn)
@@ -907,6 +883,7 @@ class _MeetingScreenState extends ConsumerState<MeetingScreen> {
                 child: isLocal
                     ? RTCVideoView(
                         _localRenderer,
+                        mirror: _isFrontCamera,
                         objectFit:
                             RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
                       )
@@ -917,43 +894,18 @@ class _MeetingScreenState extends ConsumerState<MeetingScreen> {
                                   .RTCVideoViewObjectFitCover,
                             )
                           : Container(
-                              decoration: const BoxDecoration(
-                                gradient: LinearGradient(
-                                  colors: [
-                                    Color(0xFF0F172A),
-                                    Color(0xFF1E293B),
-                                  ],
-                                  begin: Alignment.topCenter,
-                                  end: Alignment.bottomCenter,
-                                ),
-                              ),
+                              color: Colors.white.withValues(alpha: 0.03),
                               child: Center(
                                 child: Column(
                                   mainAxisAlignment: MainAxisAlignment.center,
                                   children: [
-                                    CircleAvatar(
-                                      radius: 32,
-                                      backgroundColor: AppTheme.primaryBlue
-                                          .withValues(alpha: 0.2),
-                                      child: const Icon(
-                                        Icons.person,
-                                        size: 36,
-                                        color: Colors.white70,
-                                      ),
-                                    ),
+                                    MeetraAvatar(name: name.toString(), radius: 32),
                                     const SizedBox(height: 12),
                                     const Row(
                                       mainAxisAlignment:
                                           MainAxisAlignment.center,
                                       children: [
-                                        SizedBox(
-                                          width: 12,
-                                          height: 12,
-                                          child: CircularProgressIndicator(
-                                            strokeWidth: 2,
-                                            color: AppTheme.secondaryTeal,
-                                          ),
-                                        ),
+                                        MeetraLoader(size: 16),
                                         SizedBox(width: 8),
                                         Text(
                                           'Connecting stream...',
@@ -972,22 +924,10 @@ class _MeetingScreenState extends ConsumerState<MeetingScreen> {
               )
             else
               Positioned.fill(
-                child: Container(
-                  color: const Color(0xFF0F172A),
-                  child: Center(
-                    child: CircleAvatar(
-                      radius: 36,
-                      backgroundColor: AppTheme.primaryBlue,
-                      child: Text(
-                        name.isNotEmpty ? name[0].toUpperCase() : 'S',
-                        style: const TextStyle(
-                          fontSize: 28,
-                          color: Colors.white,
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
-                    ),
-                  ),
+                child: Center(
+                  child: micOn
+                      ? PulseRings(size: 130, child: MeetraAvatar(name: name.toString(), radius: 36, ring: true))
+                      : MeetraAvatar(name: name.toString(), radius: 36),
                 ),
               ),
 
@@ -1073,11 +1013,16 @@ class _MeetingScreenState extends ConsumerState<MeetingScreen> {
         .toList();
     final allGridItems = [localUserMap, ...otherParticipants];
 
-    return Scaffold(
-      backgroundColor: const Color(0xFF0F172A),
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) _leaveMeeting();
+      },
+      child: AuroraBackground(
+      intensity: 0.8,
+      child: Scaffold(
+      backgroundColor: Colors.transparent,
       appBar: AppBar(
-        backgroundColor: Colors.transparent,
-        elevation: 0,
         automaticallyImplyLeading: false,
         title: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -1090,9 +1035,19 @@ class _MeetingScreenState extends ConsumerState<MeetingScreen> {
                 fontWeight: FontWeight.bold,
               ),
             ),
-            Text(
-              '${_participants.length} Active Participants',
-              style: const TextStyle(color: Colors.white54, fontSize: 11),
+            Row(
+              children: [
+                Container(
+                  width: 8,
+                  height: 8,
+                  decoration: const BoxDecoration(shape: BoxShape.circle, color: AppTheme.accentNeon),
+                ),
+                const SizedBox(width: 6),
+                Text(
+                  'LIVE · ${_participants.length} in the room',
+                  style: const TextStyle(color: AppTheme.textMuted, fontSize: 11.5, fontWeight: FontWeight.w700),
+                ),
+              ],
             ),
           ],
         ),
@@ -1134,23 +1089,21 @@ class _MeetingScreenState extends ConsumerState<MeetingScreen> {
                   itemBuilder: (context, index) {
                     final p = allGridItems[index];
                     final isLocal = p['userId'] == currentUserId;
-                    return _buildVideoCell(p, isLocal);
+                    return FadeSlideIn(
+                      key: ValueKey(p['userId']),
+                      beginScale: 0.9,
+                      child: _buildVideoCell(p, isLocal),
+                    );
                   },
                 ),
               ),
             ),
 
-            Container(
-              padding: const EdgeInsets.symmetric(vertical: 20, horizontal: 16),
+            GlassCard(
+              padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 16),
               margin: const EdgeInsets.fromLTRB(16, 8, 16, 20),
-              decoration: BoxDecoration(
-                color: Colors.white.withValues(alpha: 0.05),
-                borderRadius: BorderRadius.circular(24),
-                border: Border.all(
-                  color: Colors.white.withValues(alpha: 0.1),
-                  width: 1,
-                ),
-              ),
+              borderRadius: 32,
+              blur: 22,
               child: Row(
                 mainAxisAlignment: MainAxisAlignment.spaceAround,
                 children: [
@@ -1173,15 +1126,18 @@ class _MeetingScreenState extends ConsumerState<MeetingScreen> {
                     onTap: _toggleSpeaker,
                   ),
 
-                  Container(
-                    decoration: const BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: Colors.redAccent,
-                    ),
-                    child: IconButton(
-                      iconSize: 28,
-                      icon: const Icon(Icons.call_end, color: Colors.white),
-                      onPressed: _leaveMeeting,
+                  PressableScale(
+                    onTap: _leaveMeeting,
+                    pressedScale: 0.88,
+                    child: Container(
+                      width: 60,
+                      height: 60,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        gradient: const LinearGradient(colors: [Color(0xFFFB7185), Color(0xFFE11D48)]),
+                        boxShadow: [BoxShadow(color: AppTheme.danger.withValues(alpha: 0.55), blurRadius: 18)],
+                      ),
+                      child: const Icon(Icons.call_end_rounded, color: Colors.white, size: 28),
                     ),
                   ),
                 ],
@@ -1189,6 +1145,8 @@ class _MeetingScreenState extends ConsumerState<MeetingScreen> {
             ),
           ],
         ),
+      ),
+    ),
       ),
     );
   }
@@ -1210,20 +1168,24 @@ class _ControlButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final activeBg = Colors.white.withValues(alpha: 0.1);
-    final inactiveBg = Colors.redAccent.withValues(alpha: 0.15);
+    final inactiveBg = AppTheme.danger.withValues(alpha: 0.18);
 
-    return Container(
-      decoration: BoxDecoration(
-        shape: BoxShape.circle,
-        color: isActive ? activeBg : inactiveBg,
-      ),
-      child: IconButton(
-        iconSize: 24,
-        icon: Icon(
-          isActive ? activeIcon : inactiveIcon,
-          color: isActive ? Colors.white : Colors.redAccent,
+    return PressableScale(
+      onTap: onTap,
+      pressedScale: 0.88,
+      child: AnimatedContainer(
+        duration: AppTheme.fast,
+        width: 54,
+        height: 54,
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          color: isActive ? activeBg : inactiveBg,
+          border: Border.all(color: Colors.white.withValues(alpha: 0.14)),
         ),
-        onPressed: onTap,
+        child: Icon(
+          isActive ? activeIcon : inactiveIcon,
+          color: isActive ? Colors.white : AppTheme.danger,
+        ),
       ),
     );
   }
