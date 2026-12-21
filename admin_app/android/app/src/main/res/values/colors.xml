@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Meetra "ink" background, matches the Flutter splash so launch feels seamless. -->
+    <color name="meetra_ink">#070A1A</color>
+</resources>

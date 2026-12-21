@@ -2,7 +2,6 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import '../core/theme.dart';
-import '../core/secrets.dart';
 
 class AIStudyAssistantScreen extends StatefulWidget {
   const AIStudyAssistantScreen({super.key});
@@ -31,12 +30,14 @@ class _AIStudyAssistantScreenState extends State<AIStudyAssistantScreen> {
   bool _isLoading = false;
   String _customApiKey = '';
 
-  // Get active Gemini API key (user custom key takes highest priority, then environment variable, then default)
+  // Gemini model, overridable at build time (gemini-1.5-* models were retired).
+  static const String _model = String.fromEnvironment('GEMINI_MODEL', defaultValue: 'gemini-2.5-flash');
+
+  // Active Gemini API key: the user's own key first, then a build-time key
+  // passed with --dart-define=GEMINI_API_KEY=... (never committed).
   String get _apiKey {
     if (_customApiKey.isNotEmpty) return _customApiKey;
-    const envKey = String.fromEnvironment('GEMINI_API_KEY');
-    if (envKey.isNotEmpty) return envKey;
-    return defaultGeminiApiKey;
+    return const String.fromEnvironment('GEMINI_API_KEY');
   }
 
   // Pre-defined study prompt suggestions

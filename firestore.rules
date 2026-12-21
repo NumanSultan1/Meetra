@@ -1,115 +1,291 @@
 rules_version = '2';
+
+// Meetra Firestore security rules.
+//
+// Principles:
+// - Every read or write needs a signed-in user.
+// - Users can only act as themselves (createdBy / senderId / uploadedBy /
+//   reportedBy must be their own uid).
+// - Chats, calls and meetings are limited to the people taking part in them.
+// - Non-owners may only make the small self-service changes the app needs
+//   (request to join a group, leave it, register for a session).
+// - Admins (admins/{uid} doc, or role == 'admin' / isAdmin == true on the
+//   user doc) can moderate everything.
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // Helper functions
+    // ───────────────────────── Helpers ─────────────────────────
+
     function signedIn() {
       return request.auth != null;
     }
 
-    function isOwner(userId) {
-      return signedIn() && request.auth.uid == userId;
+    function uid() {
+      return request.auth.uid;
     }
 
-    // Helper to check if a user is an admin:
-    // 1. Either exists in the "admins" collection
-    // 2. Or has role == 'admin' or isAdmin == true in the "users" collection
+    function isOwner(userId) {
+      return signedIn() && uid() == userId;
+    }
+
     function isAdmin() {
       return signedIn() && (
-        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        exists(/databases/$(database)/documents/admins/$(uid())) ||
         (
-          exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+          exists(/databases/$(database)/documents/users/$(uid())) &&
           (
-            get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin' ||
-            get(/databases/$(database)/documents/users/$(request.auth.uid)).data.isAdmin == true
+            get(/databases/$(database)/documents/users/$(uid())).data.get('role', '') == 'admin' ||
+            get(/databases/$(database)/documents/users/$(uid())).data.get('isAdmin', false) == true
           )
         )
       );
     }
 
-    // --- USERS COLLECTION ---
+    function changedKeys() {
+      return request.resource.data.diff(resource.data).affectedKeys();
+    }
+
+    // Items added to / removed from a list field by this write.
+    function added(field) {
+      return request.resource.data.get(field, []).toSet()
+        .difference(resource.data.get(field, []).toSet());
+    }
+
+    function removed(field) {
+      return resource.data.get(field, []).toSet()
+        .difference(request.resource.data.get(field, []).toSet());
+    }
+
+    function moderationFields() {
+      return ['suspended', 'suspendedAt', 'banType', 'banReason', 'banEvidence',
+              'suspendedUntil', 'warnings', 'role', 'isAdmin'];
+    }
+
+    // ───────────────────────── Users ─────────────────────────
+
     match /users/{userId} {
+      // Partner search needs to read other profiles.
       allow read: if signedIn();
 
-      // Creating a user document
       allow create: if isOwner(userId) &&
-        !(request.resource.data.keys().hasAny(['suspended', 'suspendedAt', 'banType', 'banReason', 'banEvidence', 'suspendedUntil', 'warnings', 'role', 'isAdmin']));
+        !request.resource.data.keys().hasAny(moderationFields());
 
-      // Updating a user document
       allow update: if isAdmin() || (
-        isOwner(userId) &&
-        // Prevent owners from changing administrative/moderation fields on themselves
-        !(request.resource.data.diff(resource.data).affectedKeys().hasAny(['suspended', 'suspendedAt', 'banType', 'banReason', 'banEvidence', 'suspendedUntil', 'warnings', 'role', 'isAdmin']))
+        isOwner(userId) && !changedKeys().hasAny(moderationFields())
       );
 
       allow delete: if isAdmin() || isOwner(userId);
     }
 
-    // --- ADMINS COLLECTION ---
+    // ───────────────────────── Admins ─────────────────────────
+
     match /admins/{adminId} {
-      allow read: if signedIn();
+      // A user may check their own admin status; only admins see the list.
+      allow read: if isOwner(adminId) || isAdmin();
       allow write: if isAdmin();
     }
 
-    // --- GROUPS COLLECTION ---
+    // ───────────────────────── Groups ─────────────────────────
+
     match /groups/{groupId} {
+      function isGroupOwner() {
+        return signedIn() && resource.data.createdBy == uid();
+      }
+
+      // Non-owner: add or remove only yourself from pendingMembers.
+      function isJoinRequestChange() {
+        return changedKeys().hasOnly(['pendingMembers']) && (
+          (added('pendingMembers') == [uid()].toSet() && removed('pendingMembers').size() == 0) ||
+          (removed('pendingMembers') == [uid()].toSet() && added('pendingMembers').size() == 0)
+        );
+      }
+
+      // Non-owner member: remove only yourself from members.
+      function isLeaveChange() {
+        return changedKeys().hasOnly(['members']) &&
+          removed('members') == [uid()].toSet() &&
+          added('members').size() == 0;
+      }
+
       allow read: if signedIn();
-      allow create: if signedIn();
-      allow update, delete: if isAdmin() || resource.data.createdBy == request.auth.uid;
+
+      allow create: if signedIn() &&
+        request.resource.data.createdBy == uid() &&
+        request.resource.data.members == [uid()] &&
+        request.resource.data.get('pendingMembers', []).size() == 0;
+
+      allow update: if isAdmin() || isGroupOwner() ||
+        (signedIn() && (isJoinRequestChange() || isLeaveChange()));
+
+      allow delete: if isAdmin() || isGroupOwner();
     }
 
-    // --- SESSIONS COLLECTION ---
+    // ───────────────────────── Sessions ─────────────────────────
+
     match /sessions/{sessionId} {
       allow read: if signedIn();
-      allow create: if signedIn();
-      allow update, delete: if isAdmin() || resource.data.createdBy == request.auth.uid;
+
+      allow create: if signedIn() &&
+        request.resource.data.createdBy == uid() &&
+        uid() in request.resource.data.participants;
+
+      // Anyone may register themselves; owners/admins may edit anything.
+      allow update: if isAdmin() ||
+        (signedIn() && resource.data.createdBy == uid()) ||
+        (signedIn() &&
+          changedKeys().hasOnly(['participants']) &&
+          added('participants') == [uid()].toSet() &&
+          removed('participants').size() == 0);
+
+      allow delete: if isAdmin() || (signedIn() && resource.data.createdBy == uid());
     }
 
-    // --- NOTES COLLECTION ---
+    // ───────────────────────── Meetings (live session rooms) ─────────────────────────
+    // Meeting id == session id. Only people registered for the session (and
+    // admins) can join; only the session creator can terminate or kick.
+
+    function sessionData(sessionId) {
+      return get(/databases/$(database)/documents/sessions/$(sessionId)).data;
+    }
+
+    function isSessionMember(sessionId) {
+      return signedIn() &&
+        exists(/databases/$(database)/documents/sessions/$(sessionId)) &&
+        (uid() in sessionData(sessionId).participants || sessionData(sessionId).createdBy == uid());
+    }
+
+    function isSessionHost(sessionId) {
+      return signedIn() &&
+        exists(/databases/$(database)/documents/sessions/$(sessionId)) &&
+        sessionData(sessionId).createdBy == uid();
+    }
+
+    match /meetings/{meetingId} {
+      allow read: if isAdmin() || isSessionMember(meetingId);
+
+      allow create: if isAdmin() || isSessionHost(meetingId) ||
+        (isSessionMember(meetingId) && request.resource.data.get('isTerminated', false) == false);
+
+      allow update: if isAdmin() || isSessionHost(meetingId) ||
+        (isSessionMember(meetingId) && !changedKeys().hasAny(['isTerminated', 'kickedUsers']));
+
+      allow delete: if isAdmin() || isSessionHost(meetingId);
+
+      match /participants/{participantId} {
+        allow read: if isAdmin() || isSessionMember(meetingId);
+
+        // You can write your own tile, but not undo a kick.
+        allow create: if isAdmin() || isSessionHost(meetingId) ||
+          (isSessionMember(meetingId) && participantId == uid() &&
+            request.resource.data.get('isKicked', false) == false);
+
+        allow update: if isAdmin() || isSessionHost(meetingId) ||
+          (isSessionMember(meetingId) && participantId == uid() &&
+            resource.data.get('isKicked', false) == false &&
+            request.resource.data.get('isKicked', false) == false);
+
+        allow delete: if isAdmin() || isSessionHost(meetingId) ||
+          (signedIn() && participantId == uid());
+      }
+
+      match /peer_connections/{pcId} {
+        allow read, write: if isAdmin() || isSessionMember(meetingId);
+
+        match /{candidates}/{candidateId} {
+          allow read, write: if isAdmin() || isSessionMember(meetingId);
+        }
+      }
+    }
+
+    // ───────────────────────── Notes ─────────────────────────
+
     match /notes/{noteId} {
       allow read: if signedIn();
-      allow create: if signedIn();
-      allow update, delete: if isAdmin() || resource.data.uploadedBy == request.auth.uid;
+      allow create: if signedIn() && request.resource.data.uploadedBy == uid();
+      allow update, delete: if isAdmin() ||
+        (signedIn() && resource.data.uploadedBy == uid());
     }
 
-    // --- REPORTS COLLECTION ---
+    // ───────────────────────── Reports ─────────────────────────
+
     match /reports/{reportId} {
-      allow read: if isAdmin() || (signedIn() && resource.data.reportedBy == request.auth.uid);
-      allow create: if signedIn();
+      allow read: if isAdmin() || (signedIn() && resource.data.reportedBy == uid());
+      allow create: if signedIn() &&
+        request.resource.data.reportedBy == uid() &&
+        request.resource.data.status == 'pending';
       allow update, delete: if isAdmin();
     }
 
-    // --- CHATS COLLECTION ---
-    match /chats/{chatRoomId} {
-      allow read: if signedIn() && (
-        resource == null ||
-        chatRoomId.split('_').hasAny([request.auth.uid]) ||
-        request.auth.uid in resource.data.participants
+    // ───────────────────────── Chats ─────────────────────────
+    // Direct chat id = "<uidA>_<uidB>" (sorted). Group chat id = group id.
+
+    function isGroupMember(groupId) {
+      return exists(/databases/$(database)/documents/groups/$(groupId)) &&
+        uid() in get(/databases/$(database)/documents/groups/$(groupId)).data.members;
+    }
+
+    function canAccessChat(chatRoomId) {
+      return signedIn() && (
+        chatRoomId.split('_').hasAny([uid()]) ||
+        isGroupMember(chatRoomId) ||
+        isAdmin()
       );
-      allow write: if signedIn();
+    }
 
-      // Messages sub-collection
+    match /chats/{chatRoomId} {
+      // Inbox queries use where('participants', arrayContains: uid).
+      allow list: if signedIn() &&
+        (uid() in resource.data.get('participants', []) || isAdmin());
+      allow get: if canAccessChat(chatRoomId);
+      allow create, update: if canAccessChat(chatRoomId);
+      allow delete: if isAdmin();
+
       match /messages/{messageId} {
-        allow read, write: if signedIn();
+        allow read: if canAccessChat(chatRoomId);
+
+        allow create: if canAccessChat(chatRoomId) &&
+          (request.resource.data.senderId == uid() || isAdmin());
+
+        // Senders can edit their own message; others may only hide it for
+        // themselves ("delete for me").
+        allow update: if canAccessChat(chatRoomId) && (
+          resource.data.senderId == uid() ||
+          isAdmin() ||
+          (changedKeys().hasOnly(['deletedFor']) &&
+            added('deletedFor') == [uid()].toSet())
+        );
+
+        allow delete: if isAdmin() ||
+          (canAccessChat(chatRoomId) && resource.data.senderId == uid());
       }
     }
 
-    // --- CALLS COLLECTION ---
+    // ───────────────────────── Calls (1:1 WebRTC signalling) ─────────────────────────
+
+    function isCallParty(data) {
+      return signedIn() && (data.callerId == uid() || data.receiverId == uid());
+    }
+
     match /calls/{callId} {
-      allow read, write: if signedIn();
+      // resource == null lets a party keep listening after the call doc is gone.
+      allow get: if signedIn() && (resource == null || isCallParty(resource.data));
+      allow list: if signedIn() &&
+        (resource.data.receiverId == uid() || resource.data.callerId == uid());
 
-      // Candidates sub-collections
-      match /callerCandidates/{candidateId} {
-        allow read, write: if signedIn();
-      }
-      match /receiverCandidates/{candidateId} {
-        allow read, write: if signedIn();
+      allow create: if signedIn() && request.resource.data.callerId == uid();
+      allow update, delete: if isCallParty(resource.data) || isAdmin();
+
+      match /{candidates}/{candidateId} {
+        allow read, write: if signedIn() &&
+          isCallParty(get(/databases/$(database)/documents/calls/$(callId)).data);
       }
     }
 
-    // --- ADMIN LOGS COLLECTION ---
+    // ───────────────────────── Admin audit log ─────────────────────────
+
     match /admin_logs/{logId} {
-      allow read, write: if isAdmin();
+      allow read, create: if isAdmin();
+      allow update, delete: if false; // audit trail is append-only
     }
   }
 }
