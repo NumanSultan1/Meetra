@@ -106,8 +106,10 @@ class AppTheme {
       pageTransitionsTheme: const PageTransitionsTheme(
         builders: {
           TargetPlatform.android: AuroraPageTransitionsBuilder(),
-          TargetPlatform.iOS: AuroraPageTransitionsBuilder(),
-          TargetPlatform.macOS: AuroraPageTransitionsBuilder(),
+          // Keep the native Cupertino transition on Apple platforms so the
+          // swipe-back gesture keeps working.
+          TargetPlatform.iOS: CupertinoPageTransitionsBuilder(),
+          TargetPlatform.macOS: CupertinoPageTransitionsBuilder(),
           TargetPlatform.windows: AuroraPageTransitionsBuilder(),
           TargetPlatform.linux: AuroraPageTransitionsBuilder(),
           TargetPlatform.fuchsia: AuroraPageTransitionsBuilder(),

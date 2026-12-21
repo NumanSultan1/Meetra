@@ -5,6 +5,7 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import '../core/providers.dart';
 import '../core/theme.dart';
 
+/// Join requests for every group the signed-in user owns.
 class GroupRequestsScreen extends ConsumerStatefulWidget {
   const GroupRequestsScreen({super.key});
 
@@ -13,156 +14,115 @@ class GroupRequestsScreen extends ConsumerStatefulWidget {
 }
 
 class _GroupRequestsScreenState extends ConsumerState<GroupRequestsScreen> {
-  bool _isLoading = false;
+  // Created once (it used to be rebuilt on every setState, flashing a spinner).
+  late final Stream<QuerySnapshot<Map<String, dynamic>>> _stream = FirebaseFirestore.instance
+      .collection('groups')
+      .where('createdBy', isEqualTo: ref.read(currentUserIdProvider))
+      .snapshots();
 
-  Future<void> _approveRequest(String groupId, String userId) async {
-    setState(() => _isLoading = true);
+  final Set<String> _busy = {};
+
+  Future<void> _decide(String groupId, String userId, {required bool approve}) async {
+    final key = '${groupId}_$userId';
+    setState(() => _busy.add(key));
     try {
-      await ref.read(groupRepositoryProvider).approveJoin(groupId, userId);
+      final repo = ref.read(groupRepositoryProvider);
+      if (approve) {
+        await repo.approveJoin(groupId, userId);
+      } else {
+        await repo.rejectJoin(groupId, userId);
+      }
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('User approved and joined the group successfully!'), backgroundColor: Colors.green),
+        showMeetraSnack(
+          context,
+          approve ? 'Approved! They can now chat with the group.' : 'Request declined.',
+          type: approve ? SnackType.success : SnackType.info,
         );
       }
     } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Failed to approve request: $e')),
-        );
-      }
+      if (mounted) showMeetraSnack(context, 'Could not update request: $e', type: SnackType.error);
     } finally {
-      if (mounted) setState(() => _isLoading = false);
-    }
-  }
-
-  Future<void> _rejectRequest(String groupId, String userId) async {
-    setState(() => _isLoading = true);
-    try {
-      await ref.read(groupRepositoryProvider).rejectJoin(groupId, userId);
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Join request declined.'), backgroundColor: Colors.redAccent),
-        );
-      }
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Failed to reject request: $e')),
-        );
-      }
-    } finally {
-      if (mounted) setState(() => _isLoading = false);
+      if (mounted) setState(() => _busy.remove(key));
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    final currentUserId = ref.watch(authRepositoryProvider).currentUser?.id ?? '';
-
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('Join Requests', style: TextStyle(fontWeight: FontWeight.bold)),
-      ),
-      body: RadialBackground(
-        child: StreamBuilder<QuerySnapshot>(
-          stream: FirebaseFirestore.instance
-              .collection('groups')
-              .where('createdBy', isEqualTo: currentUserId)
-              .snapshots(),
+    final text = Theme.of(context).textTheme;
+    return AuroraBackground(
+      child: Scaffold(
+        backgroundColor: Colors.transparent,
+        appBar: AppBar(title: const Text('Join requests')),
+        body: StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+          stream: _stream,
           builder: (context, snapshot) {
             if (snapshot.hasError) {
-              return Center(child: Text('Error loading requests: ${snapshot.error}'));
+              return const EmptyState(
+                icon: Icons.cloud_off_rounded,
+                title: "Couldn't load requests",
+                message: 'Check your connection and try again.',
+              );
             }
-            if (snapshot.connectionState == ConnectionState.waiting) {
-              return const Center(child: CircularProgressIndicator());
+            if (snapshot.connectionState == ConnectionState.waiting && !snapshot.hasData) {
+              return const SkeletonList(count: 3);
             }
 
-            final docs = snapshot.data?.docs ?? [];
-            final groupsWithRequests = docs
-                .map((d) => GroupModel.fromMap(d.data() as Map<String, dynamic>, d.id))
+            final groups = (snapshot.data?.docs ?? [])
+                .map((d) => GroupModel.fromMap(d.data(), d.id))
                 .where((g) => g.pendingMembers.isNotEmpty)
                 .toList();
 
-            if (groupsWithRequests.isEmpty) {
-              return Center(
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Icon(Icons.mark_email_read_outlined, size: 64, color: Colors.grey.shade400),
-                    const SizedBox(height: 16),
-                    const Text(
-                      'No pending join requests.',
-                      style: TextStyle(fontSize: 16, color: Colors.grey, fontWeight: FontWeight.bold),
-                    ),
-                  ],
-                ),
+            if (groups.isEmpty) {
+              return const EmptyState(
+                icon: Icons.mark_email_read_rounded,
+                title: "You're all caught up",
+                message: 'New requests to join your groups will show up here.',
               );
             }
 
-            return Stack(
-              children: [
-                ListView.builder(
-                  itemCount: groupsWithRequests.length,
-                  padding: const EdgeInsets.all(16),
-                  itemBuilder: (context, index) {
-                    final group = groupsWithRequests[index];
-
-                    return Container(
-                      margin: const EdgeInsets.only(bottom: 16),
-                      child: GlassCard(
-                        padding: const EdgeInsets.all(16),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
+            return ListView.builder(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
+              itemCount: groups.length,
+              itemBuilder: (context, idx) {
+                final group = groups[idx];
+                return FadeSlideIn.staggered(
+                  key: ValueKey(group.id),
+                  index: idx,
+                  child: GlassCard(
+                    margin: const EdgeInsets.only(bottom: 14),
+                    padding: const EdgeInsets.all(16),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
                           children: [
-                            Row(
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                              children: [
-                                Expanded(
-                                  child: Text(
-                                    group.name,
-                                    style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
-                                  ),
-                                ),
-                                Container(
-                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                                  decoration: BoxDecoration(
-                                    color: AppTheme.secondaryTeal.withValues(alpha: 0.1),
-                                    borderRadius: BorderRadius.circular(6),
-                                  ),
-                                  child: Text(
-                                    group.semester,
-                                    style: const TextStyle(
-                                      fontSize: 11,
-                                      color: AppTheme.secondaryTeal,
-                                      fontWeight: FontWeight.bold,
-                                    ),
-                                  ),
-                                ),
-                              ],
+                            const GlowIconBadge(icon: Icons.hub_rounded, size: 40),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(group.name, style: text.titleMedium?.copyWith(fontWeight: FontWeight.w800)),
+                                  Text('${group.pendingMembers.length} waiting · ${group.subject}',
+                                      style: text.bodySmall?.copyWith(color: AppTheme.textMuted)),
+                                ],
+                              ),
                             ),
-                            const Divider(height: 24, color: Colors.white24),
-                            ...group.pendingMembers.map((uid) {
-                              return Padding(
-                                padding: const EdgeInsets.only(bottom: 8.0),
-                                child: _PendingMemberRow(
-                                  userId: uid,
-                                  onApprove: () => _approveRequest(group.id, uid),
-                                  onReject: () => _rejectRequest(group.id, uid),
-                                ),
-                              );
-                            }),
                           ],
                         ),
-                      ),
-                    );
-                  },
-                ),
-                if (_isLoading)
-                  Container(
-                    color: Colors.black38,
-                    child: const Center(child: CircularProgressIndicator()),
+                        const SizedBox(height: 12),
+                        ...group.pendingMembers.map((uid) => _PendingMemberRow(
+                              key: ValueKey('${group.id}_$uid'),
+                              userId: uid,
+                              busy: _busy.contains('${group.id}_$uid'),
+                              onApprove: () => _decide(group.id, uid, approve: true),
+                              onReject: () => _decide(group.id, uid, approve: false),
+                            )),
+                      ],
+                    ),
                   ),
-              ],
+                );
+              },
             );
           },
         ),
@@ -173,11 +133,14 @@ class _GroupRequestsScreenState extends ConsumerState<GroupRequestsScreen> {
 
 class _PendingMemberRow extends ConsumerStatefulWidget {
   final String userId;
+  final bool busy;
   final VoidCallback onApprove;
   final VoidCallback onReject;
 
   const _PendingMemberRow({
+    super.key,
     required this.userId,
+    required this.busy,
     required this.onApprove,
     required this.onReject,
   });
@@ -187,115 +150,60 @@ class _PendingMemberRow extends ConsumerStatefulWidget {
 }
 
 class _PendingMemberRowState extends ConsumerState<_PendingMemberRow> {
-  UserModel? _user;
-  bool _loadingUser = true;
-
-  @override
-  void initState() {
-    super.initState();
-    _fetchUser();
-  }
-
-  Future<void> _fetchUser() async {
-    try {
-      final user = await ref.read(userRepositoryProvider).getUser(widget.userId);
-      if (mounted) {
-        setState(() {
-          _user = user;
-          _loadingUser = false;
-        });
-      }
-    } catch (_) {
-      if (mounted) {
-        setState(() {
-          _loadingUser = false;
-        });
-      }
-    }
-  }
+  late final Future<UserModel> _user = ref.read(userRepositoryProvider).getUser(widget.userId);
 
   @override
   Widget build(BuildContext context) {
-    if (_loadingUser) {
-      return const SizedBox(
-        height: 48,
-        child: Center(child: SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))),
-      );
-    }
-
-    if (_user == null) {
-      return Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        children: [
-          const Text('Unknown Student', style: TextStyle(color: Colors.grey)),
-          Row(
+    return FutureBuilder<UserModel>(
+      future: _user,
+      builder: (context, snap) {
+        final user = snap.data;
+        final name = user?.name ?? (snap.hasError ? 'Unknown student' : 'Loading…');
+        final details = [user?.university ?? '', user?.semester ?? ''].where((s) => s.isNotEmpty).join(' · ');
+        return Container(
+          margin: const EdgeInsets.only(top: 8),
+          padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 10),
+          decoration: BoxDecoration(
+            color: Colors.white.withValues(alpha: 0.05),
+            borderRadius: BorderRadius.circular(14),
+          ),
+          child: Row(
             children: [
-              IconButton(onPressed: widget.onReject, icon: const Icon(Icons.close, color: Colors.redAccent)),
-            ],
-          ),
-        ],
-      );
-    }
-
-    return Container(
-      padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 10),
-      decoration: BoxDecoration(
-        color: Colors.white.withValues(alpha: 0.05),
-        borderRadius: BorderRadius.circular(12),
-      ),
-      child: Row(
-        children: [
-          CircleAvatar(
-            radius: 18,
-            backgroundImage: NetworkImage(
-              _user!.profileImage.isNotEmpty
-                  ? _user!.profileImage
-                  : 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150',
-            ),
-          ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  _user!.name,
-                  style: const TextStyle(fontSize: 14, fontWeight: FontWeight.bold),
+              MeetraAvatar(name: name, imageUrl: user?.profileImage, radius: 20),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(name, style: const TextStyle(fontWeight: FontWeight.w700), overflow: TextOverflow.ellipsis),
+                    if (details.isNotEmpty)
+                      Text(details,
+                          style: const TextStyle(fontSize: 11, color: AppTheme.textMuted),
+                          overflow: TextOverflow.ellipsis),
+                  ],
                 ),
-                Text(
-                  _user!.email,
-                  style: const TextStyle(fontSize: 11, color: Colors.grey),
-                  overflow: TextOverflow.ellipsis,
+              ),
+              if (widget.busy)
+                const Padding(padding: EdgeInsets.all(8), child: MeetraLoader(size: 24))
+              else ...[
+                IconButton.filledTonal(
+                  tooltip: 'Approve',
+                  style: IconButton.styleFrom(backgroundColor: AppTheme.success.withValues(alpha: 0.2)),
+                  onPressed: widget.onApprove,
+                  icon: const Icon(Icons.check_rounded, color: AppTheme.success),
+                ),
+                const SizedBox(width: 4),
+                IconButton.filledTonal(
+                  tooltip: 'Decline',
+                  style: IconButton.styleFrom(backgroundColor: AppTheme.danger.withValues(alpha: 0.2)),
+                  onPressed: widget.onReject,
+                  icon: const Icon(Icons.close_rounded, color: AppTheme.danger),
                 ),
               ],
-            ),
-          ),
-          Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              IconButton(
-                style: IconButton.styleFrom(
-                  backgroundColor: Colors.green.withValues(alpha: 0.2),
-                  padding: const EdgeInsets.all(6),
-                ),
-                onPressed: widget.onApprove,
-                icon: const Icon(Icons.check, color: Colors.green, size: 18),
-                constraints: const BoxConstraints(),
-              ),
-              const SizedBox(width: 8),
-              IconButton(
-                style: IconButton.styleFrom(
-                  backgroundColor: Colors.redAccent.withValues(alpha: 0.2),
-                  padding: const EdgeInsets.all(6),
-                ),
-                onPressed: widget.onReject,
-                icon: const Icon(Icons.close, color: Colors.redAccent, size: 18),
-                constraints: const BoxConstraints(),
-              ),
             ],
           ),
-        ],
-      ),
+        );
+      },
     );
   }
 }
