@@ -2,3 +2,14 @@
 .DS_Store
 *.iml
 .idea/
+.vscode/
+
+# Flutter / Dart build output
+**/build/
+**/.dart_tool/
+**/.flutter-plugins
+**/.flutter-plugins-dependencies
+
+# Local secrets
+.env
+*.env
