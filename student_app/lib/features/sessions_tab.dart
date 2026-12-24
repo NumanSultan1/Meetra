@@ -24,57 +24,40 @@ class _AlarmInfo {
 }
 
 class _SessionsTabState extends ConsumerState<SessionsTab> {
-  List<SessionModel> _sessions = [];
-  bool _isLoading = false;
-  Timer? _stateRefreshTimer;
+  // Live updates instead of re-downloading every session every 15 seconds.
+  late final Stream<List<SessionModel>> _sessionsStream = ref.read(sessionRepositoryProvider).getSessionsStream();
+  StreamSubscription<List<SessionModel>>? _alarmSub;
+  Timer? _clockTimer;
   final Map<String, _AlarmInfo> _scheduledSessionAlarms = {};
 
   @override
   void initState() {
     super.initState();
-    _loadSessions();
-    _stateRefreshTimer = Timer.periodic(const Duration(seconds: 15), (timer) {
-      if (mounted) {
-        _loadSessions(showSpinner: false);
-      }
+    // Separate subscription for reminders (don't share one stream with the UI).
+    _alarmSub = ref.read(sessionRepositoryProvider).getSessionsStream().listen(
+      (list) => _scheduleSessionAlarms(_visible(list), ref.read(currentUserIdProvider)),
+      onError: (Object e) => debugPrint('Session alarm listener error: $e'),
+    );
+    // Re-render once a minute so "Join" buttons unlock on time.
+    _clockTimer = Timer.periodic(const Duration(minutes: 1), (_) {
+      if (mounted) setState(() {});
     });
   }
 
   @override
   void dispose() {
-    _stateRefreshTimer?.cancel();
+    _alarmSub?.cancel();
+    _clockTimer?.cancel();
     for (final alarm in _scheduledSessionAlarms.values) {
       alarm.timer.cancel();
     }
     super.dispose();
   }
 
-  Future<void> _loadSessions({bool showSpinner = true}) async {
-    if (showSpinner && _sessions.isEmpty) {
-      setState(() => _isLoading = true);
-    }
-    try {
-      final list = await ref.read(sessionRepositoryProvider).getSessions();
-      if (mounted) {
-        final now = DateTime.now();
-        // Hide sessions that ended more than 24 hours ago
-        final visible = list.where((s) {
-          final cutoff = s.date.add(const Duration(hours: 24));
-          return now.isBefore(cutoff);
-        }).toList();
-        setState(() {
-          _sessions = visible;
-        });
-        final currentUserId = ref.read(currentUserProvider)?.id ?? ref.read(authRepositoryProvider).currentUser?.id ?? '';
-        _scheduleSessionAlarms(visible, currentUserId);
-      }
-    } catch (_) {
-      // Ignore background errors
-    } finally {
-      if (mounted && showSpinner) {
-        setState(() => _isLoading = false);
-      }
-    }
+  /// Hide sessions that ended more than 24 hours ago.
+  List<SessionModel> _visible(List<SessionModel> list) {
+    final now = DateTime.now();
+    return list.where((s) => now.isBefore(s.date.add(const Duration(hours: 24)))).toList();
   }
 
   void _scheduleSessionAlarms(List<SessionModel> sessions, String currentUserId) {
@@ -82,73 +65,51 @@ class _SessionsTabState extends ConsumerState<SessionsTab> {
     final activeSessionIds = <String>{};
 
     for (final session in sessions) {
-      if (session.participants.contains(currentUserId)) {
-        activeSessionIds.add(session.id);
+      if (!session.participants.contains(currentUserId)) continue;
+      activeSessionIds.add(session.id);
 
-        // If an alarm is already scheduled for this session and its date hasn't changed, skip rescheduling
-        if (_scheduledSessionAlarms.containsKey(session.id) &&
-            _scheduledSessionAlarms[session.id]!.date == session.date) {
-          continue;
-        }
+      final existing = _scheduledSessionAlarms[session.id];
+      if (existing != null && existing.date == session.date) continue;
+      existing?.timer.cancel();
+      _scheduledSessionAlarms.remove(session.id);
 
-        // Otherwise, cancel any existing alarm for this session
-        if (_scheduledSessionAlarms.containsKey(session.id)) {
-          _scheduledSessionAlarms[session.id]!.timer.cancel();
-          _scheduledSessionAlarms.remove(session.id);
-        }
-
-        // Calculate alarm time (5 minutes before session starts)
-        final alarmTime = session.date.subtract(const Duration(minutes: 5));
-
-        if (alarmTime.isAfter(now)) {
-          final difference = alarmTime.difference(now);
-          final timer = Timer(difference, () {
-            if (mounted) {
-              _triggerSessionStartNotification(session, minutesBefore: 5);
-              setState(() {});
-            }
-          });
-          _scheduledSessionAlarms[session.id] = _AlarmInfo(date: session.date, timer: timer);
-        } else if (session.date.isAfter(now)) {
-          // Less than 5 minutes remain, fire immediately/soon
-          final remainingMinutes = session.date.difference(now).inMinutes;
-          final timer = Timer(const Duration(milliseconds: 500), () {
-            if (mounted) {
-              _triggerSessionStartNotification(session, minutesBefore: remainingMinutes);
-              setState(() {});
-            }
-          });
-          _scheduledSessionAlarms[session.id] = _AlarmInfo(date: session.date, timer: timer);
-        }
+      // Remind 5 minutes before the session starts.
+      final alarmTime = session.date.subtract(const Duration(minutes: 5));
+      if (alarmTime.isAfter(now)) {
+        final timer = Timer(alarmTime.difference(now), () {
+          if (mounted) {
+            _triggerSessionStartNotification(session, minutesBefore: 5);
+            setState(() {});
+          }
+        });
+        _scheduledSessionAlarms[session.id] = _AlarmInfo(date: session.date, timer: timer);
+      } else if (session.date.isAfter(now)) {
+        final remainingMinutes = session.date.difference(now).inMinutes;
+        final timer = Timer(const Duration(milliseconds: 500), () {
+          if (mounted) _triggerSessionStartNotification(session, minutesBefore: remainingMinutes);
+        });
+        _scheduledSessionAlarms[session.id] = _AlarmInfo(date: session.date, timer: timer);
       }
     }
 
-    // Clean up any alarms for sessions that are no longer active
     final removedIds = _scheduledSessionAlarms.keys.where((id) => !activeSessionIds.contains(id)).toList();
     for (final id in removedIds) {
-      _scheduledSessionAlarms[id]!.timer.cancel();
-      _scheduledSessionAlarms.remove(id);
+      _scheduledSessionAlarms.remove(id)?.timer.cancel();
     }
   }
 
   void _triggerSessionStartNotification(SessionModel session, {int minutesBefore = 0}) {
-    final String bodyText;
-    if (minutesBefore > 0) {
-      bodyText = 'Your study session "${session.title}" starts in $minutesBefore minutes! Tap to prepare.';
-    } else {
-      bodyText = 'Your study session "${session.title}" has started! Tap to join the meeting.';
-    }
+    final bodyText = minutesBefore > 0
+        ? '"${session.title}" starts in $minutesBefore minute${minutesBefore == 1 ? '' : 's'}. Tap to get ready.'
+        : '"${session.title}" has started. Tap to join.';
 
-    NotificationService.showNotification(
-      id: session.id.hashCode,
-      title: 'Study Session Reminder',
-      body: bodyText,
-    );
+    NotificationService.showNotification(id: session.id.hashCode, title: 'Study session reminder', body: bodyText);
     if (mounted) {
       InAppNotificationManager.show(
         context: context,
-        title: 'Study Session Reminder',
+        title: 'Study session reminder',
         body: bodyText,
+        icon: Icons.event_available_rounded,
         onTap: () => _onJoinMeetingPressed(context, session),
       );
     }
@@ -157,308 +118,310 @@ class _SessionsTabState extends ConsumerState<SessionsTab> {
   Future<void> _onJoinMeetingPressed(BuildContext context, SessionModel session) async {
     try {
       final doc = await FirebaseFirestore.instance.collection('meetings').doc(session.id).get();
-      if (doc.exists) {
-        final data = doc.data();
-        if (data != null && data['isTerminated'] == true) {
-          if (context.mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(
-                content: Text('This meeting has been terminated by the admin.'),
-                backgroundColor: Colors.redAccent,
-              ),
-            );
-          }
-          return;
+      if (doc.data()?['isTerminated'] == true) {
+        if (context.mounted) {
+          showMeetraSnack(context, 'The host has ended this meeting.', type: SnackType.warning);
         }
+        return;
       }
     } catch (e) {
       debugPrint('Error checking meeting status: $e');
     }
 
     if (context.mounted) {
-      Navigator.push(
-        context,
-        MaterialPageRoute(
-          builder: (_) => MeetingScreen(session: session),
-        ),
-      );
+      Navigator.push(context, MaterialPageRoute(builder: (_) => MeetingScreen(session: session)));
     }
   }
 
   Future<void> _joinSession(SessionModel session) async {
-    final currentUserId = ref.read(authRepositoryProvider).currentUser?.id ?? '';
+    final currentUserId = ref.read(currentUserIdProvider);
     if (session.participants.contains(currentUserId)) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('You are already registered for this session.')),
-      );
+      showMeetraSnack(context, 'You are already registered for this session.');
       return;
     }
-    await ref.read(sessionRepositoryProvider).joinSession(session.id, currentUserId);
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Successfully registered for the study session!')),
-    );
-    _loadSessions();
+    try {
+      await ref.read(sessionRepositoryProvider).joinSession(session.id, currentUserId);
+      if (mounted) showMeetraSnack(context, "You're in! We'll remind you 5 minutes before.", type: SnackType.success);
+    } catch (e) {
+      if (mounted) showMeetraSnack(context, 'Could not join: $e', type: SnackType.error);
+    }
   }
 
   @override
   Widget build(BuildContext context) {
-    final currentUserId = ref.watch(authRepositoryProvider).currentUser?.id ?? '';
-    final now = DateTime.now();
-    final visibleSessions = _sessions.where((s) {
-      final cutoff = s.date.add(const Duration(hours: 24));
-      return now.isBefore(cutoff);
-    }).toList();
+    final currentUserId = ref.watch(currentUserIdProvider);
 
     return Scaffold(
-      floatingActionButton: FloatingActionButton(
-        backgroundColor: AppTheme.primaryBlue,
-        foregroundColor: Colors.white,
-        onPressed: () => _showScheduleSessionDialog(),
-        child: const Icon(Icons.add),
+      backgroundColor: Colors.transparent,
+      floatingActionButton: FloatingActionButton.extended(
+        heroTag: 'fab_sessions',
+        onPressed: _showScheduleSessionDialog,
+        icon: const Icon(Icons.event_available_rounded),
+        label: const Text('Schedule', style: TextStyle(fontWeight: FontWeight.w700)),
       ),
-      body: _isLoading
-          ? const Center(child: CircularProgressIndicator())
-          : visibleSessions.isEmpty
-              ? const Center(child: Text('No study sessions scheduled yet.'))
-              : ListView.builder(
-                  itemCount: visibleSessions.length,
-                  padding: const EdgeInsets.all(16),
-                  itemBuilder: (context, idx) {
-                    final session = visibleSessions[idx];
-                    final isParticipant = session.participants.contains(currentUserId);
-
-                    return Container(
-                      margin: const EdgeInsets.only(bottom: 16),
-                      child: GlassCard(
-                        padding: const EdgeInsets.all(16),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Row(
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                              children: [
-                                Expanded(
-                                  child: Text(
-                                    session.title,
-                                    style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
-                                  ),
-                                ),
-                                Container(
-                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                                  decoration: BoxDecoration(
-                                    color: AppTheme.primaryBlue.withValues(alpha: 0.1),
-                                    borderRadius: BorderRadius.circular(6),
-                                  ),
-                                  child: Text(
-                                    session.subject,
-                                    style: const TextStyle(fontSize: 12, color: AppTheme.primaryBlue, fontWeight: FontWeight.bold),
-                                  ),
-                                ),
-                              ],
-                            ),
-                            const SizedBox(height: 12),
-                            Row(
-                              children: [
-                                const Icon(Icons.calendar_today, size: 16, color: Colors.grey),
-                                const SizedBox(width: 8),
-                                Text(
-                                  DateFormat('EEEE, MMM d • hh:mm a').format(session.date),
-                                  style: const TextStyle(color: Colors.grey, fontSize: 14),
-                                ),
-                              ],
-                            ),
-                            const SizedBox(height: 12),
-                            Row(
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                              children: [
-                                Text(
-                                  '${session.participants.length} attending',
-                                  style: const TextStyle(fontSize: 13, fontWeight: FontWeight.bold),
-                                ),
-                                Builder(
-                                  builder: (context) {
-                                    final now = DateTime.now();
-                                    // Joinable from 5 min before start until 24 hours after
-                                    final isStartingSoonOrActive =
-                                        now.isAfter(session.date.subtract(const Duration(minutes: 5))) &&
-                                        now.isBefore(session.date.add(const Duration(hours: 24)));
-                                    return isParticipant
-                                        ? (isStartingSoonOrActive
-                                            ? ElevatedButton.icon(
-                                                style: ElevatedButton.styleFrom(
-                                                  backgroundColor: AppTheme.secondaryTeal,
-                                                  foregroundColor: Colors.white,
-                                                  elevation: 2,
-                                                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                                                ),
-                                                onPressed: () => _onJoinMeetingPressed(context, session),
-                                                icon: const Icon(Icons.videocam, size: 18),
-                                                label: const Text('Join Meeting', style: TextStyle(fontWeight: FontWeight.bold)),
-                                              )
-                                            : ElevatedButton(
-                                                style: ElevatedButton.styleFrom(
-                                                  backgroundColor: Colors.white.withValues(alpha: 0.1),
-                                                  foregroundColor: Colors.white70,
-                                                  elevation: 0,
-                                                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                                                ),
-                                                onPressed: null,
-                                                child: const Text('Awaiting Time'),
-                                              ))
-                                        : ElevatedButton(
-                                            style: ElevatedButton.styleFrom(
-                                              backgroundColor: AppTheme.primaryBlue,
-                                              foregroundColor: Colors.white,
-                                              elevation: 0,
-                                              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                                            ),
-                                            onPressed: () => _joinSession(session),
-                                            child: const Text('Join Session'),
-                                          );
-                                  },
-                                ),
-                              ],
-                            ),
-                          ],
-                        ),
-                      ),
-                    );
-                  },
+      body: StreamBuilder<List<SessionModel>>(
+        stream: _sessionsStream,
+        builder: (context, snapshot) {
+          if (snapshot.connectionState == ConnectionState.waiting && !snapshot.hasData) {
+            return const SkeletonList();
+          }
+          if (snapshot.hasError) {
+            return const EmptyState(
+              icon: Icons.cloud_off_rounded,
+              title: "Couldn't load sessions",
+              message: 'Check your connection and try again.',
+            );
+          }
+          final sessions = _visible(snapshot.data ?? []);
+          if (sessions.isEmpty) {
+            return const EmptyState(
+              icon: Icons.event_note_rounded,
+              title: 'No sessions scheduled',
+              message: 'Plan a study session and invite others to join you live.',
+            );
+          }
+          return ListView.builder(
+            itemCount: sessions.length,
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 96),
+            itemBuilder: (context, idx) {
+              final session = sessions[idx];
+              return FadeSlideIn.staggered(
+                key: ValueKey(session.id),
+                index: idx,
+                child: _SessionCard(
+                  session: session,
+                  isParticipant: session.participants.contains(currentUserId),
+                  isHost: session.createdBy == currentUserId,
+                  onJoinSession: () => _joinSession(session),
+                  onJoinMeeting: () => _onJoinMeetingPressed(context, session),
                 ),
+              );
+            },
+          );
+        },
+      ),
     );
   }
 
   void _showScheduleSessionDialog() {
     final titleCtrl = TextEditingController();
     final subCtrl = TextEditingController();
-    DateTime selectedDateTime = DateTime.now().add(const Duration(days: 1));
+    final now = DateTime.now();
+    DateTime selectedDateTime = DateTime(now.year, now.month, now.day, now.hour + 1);
+    bool saving = false;
 
-    showDialog(
+    showDialog<void>(
       context: context,
-      builder: (ctx) => PremiumDialog(
-        title: 'Schedule Study Session',
-        icon: Icons.event,
-        content: StatefulBuilder(
-          builder: (context, setDialogState) => Column(
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => PremiumDialog(
+          title: 'Schedule a session',
+          icon: Icons.event_rounded,
+          content: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               TextField(
                 controller: titleCtrl,
-                decoration: InputDecoration(
-                  labelText: 'Session Title',
-                  enabledBorder: OutlineInputBorder(
-                    borderSide: BorderSide(color: Colors.grey.withValues(alpha: 0.3)),
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                  focusedBorder: OutlineInputBorder(
-                    borderSide: const BorderSide(color: AppTheme.primaryBlue),
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                ),
+                maxLength: 50,
+                decoration: const InputDecoration(labelText: 'Session title', counterText: ''),
               ),
               const SizedBox(height: 12),
               TextField(
                 controller: subCtrl,
-                decoration: InputDecoration(
-                  labelText: 'Subject (e.g. Physics)',
-                  enabledBorder: OutlineInputBorder(
-                    borderSide: BorderSide(color: Colors.grey.withValues(alpha: 0.3)),
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                  focusedBorder: OutlineInputBorder(
-                    borderSide: const BorderSide(color: AppTheme.primaryBlue),
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                ),
+                maxLength: 50,
+                decoration: const InputDecoration(labelText: 'Subject (e.g. Physics)', counterText: ''),
               ),
               const SizedBox(height: 16),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  const Text('Date & Time: ', style: TextStyle(fontWeight: FontWeight.bold)),
-                  TextButton.icon(
-                    style: TextButton.styleFrom(foregroundColor: AppTheme.secondaryTeal),
-                    icon: const Icon(Icons.calendar_today, size: 16),
-                    label: Text(
-                      DateFormat('MMM d, hh:mm a').format(selectedDateTime),
-                      style: const TextStyle(fontWeight: FontWeight.bold),
+              GlassCard(
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                borderRadius: 16,
+                onTap: () async {
+                  final date = await showDatePicker(
+                    context: ctx,
+                    initialDate: selectedDateTime,
+                    firstDate: DateTime(now.year, now.month, now.day),
+                    lastDate: now.add(const Duration(days: 90)),
+                  );
+                  if (date == null || !ctx.mounted) return;
+                  final time = await showTimePicker(
+                    context: ctx,
+                    initialTime: TimeOfDay.fromDateTime(selectedDateTime),
+                  );
+                  if (time == null) return;
+                  setDialogState(() {
+                    selectedDateTime = DateTime(date.year, date.month, date.day, time.hour, time.minute);
+                  });
+                },
+                child: Row(
+                  children: [
+                    const Icon(Icons.calendar_month_rounded, color: AppTheme.secondaryTeal),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Text(
+                        DateFormat('EEE, MMM d · h:mm a').format(selectedDateTime),
+                        style: const TextStyle(fontWeight: FontWeight.w700),
+                      ),
                     ),
-                    onPressed: () async {
-                      final date = await showDatePicker(
-                        context: context,
-                        initialDate: selectedDateTime,
-                        firstDate: DateTime.now(),
-                        lastDate: DateTime.now().add(const Duration(days: 30)),
-                      );
-                      if (date != null) {
-                        if (!context.mounted) return;
-                        final time = await showTimePicker(
-                          context: context,
-                          initialTime: TimeOfDay.fromDateTime(selectedDateTime),
-                        );
-                        if (time != null) {
-                          setDialogState(() {
-                            selectedDateTime = DateTime(
-                              date.year,
-                              date.month,
-                              date.day,
-                              time.hour,
-                              time.minute,
-                            );
-                          });
-                        }
-                      }
-                    },
-                  ),
-                ],
+                    const Icon(Icons.edit_rounded, size: 18, color: AppTheme.textMuted),
+                  ],
+                ),
               ),
             ],
           ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel'),
-          ),
-          const SizedBox(width: 12),
-          ElevatedButton(
-            style: ElevatedButton.styleFrom(
-              backgroundColor: AppTheme.primaryBlue,
-              foregroundColor: Colors.white,
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+            const SizedBox(width: 8),
+            ElevatedButton(
+              onPressed: saving
+                  ? null
+                  : () async {
+                      final title = titleCtrl.text.trim();
+                      final sub = subCtrl.text.trim();
+                      if (title.isEmpty || sub.isEmpty) {
+                        showMeetraSnack(context, 'Please enter a title and subject.', type: SnackType.warning);
+                        return;
+                      }
+                      if (selectedDateTime.isBefore(DateTime.now())) {
+                        showMeetraSnack(context, 'Please pick a time in the future.', type: SnackType.warning);
+                        return;
+                      }
+                      final currentUserId = ref.read(currentUserIdProvider);
+                      setDialogState(() => saving = true);
+                      try {
+                        await ref.read(sessionRepositoryProvider).createSession(SessionModel(
+                              id: '',
+                              title: title,
+                              subject: sub,
+                              date: selectedDateTime,
+                              createdBy: currentUserId,
+                              participants: [currentUserId],
+                            ));
+                        if (ctx.mounted) Navigator.pop(ctx);
+                        if (mounted) showMeetraSnack(context, 'Session scheduled!', type: SnackType.success);
+                      } catch (e) {
+                        if (ctx.mounted) setDialogState(() => saving = false);
+                        if (mounted) showMeetraSnack(context, 'Could not schedule: $e', type: SnackType.error);
+                      }
+                    },
+              child: saving ? const MeetraLoader.small() : const Text('Schedule'),
             ),
-            onPressed: () async {
-              final title = titleCtrl.text.trim();
-              final sub = subCtrl.text.trim();
-              if (title.isEmpty || sub.isEmpty) {
-                ScaffoldMessenger.of(ctx).showSnackBar(
-                  const SnackBar(content: Text('Please enter a valid session title and subject.')),
-                );
-                return;
-              }
-              if (title.length > 50 || sub.length > 50) {
-                ScaffoldMessenger.of(ctx).showSnackBar(
-                  const SnackBar(content: Text('Title and Subject must be 50 characters or less.')),
-                );
-                return;
-              }
-              final currentUserId = ref.read(currentUserProvider)?.id ?? ref.read(authRepositoryProvider).currentUser?.id ?? '';
-              final newSession = SessionModel(
-                id: '',
-                title: title,
-                subject: sub,
-                date: selectedDateTime,
-                createdBy: currentUserId,
-                participants: [currentUserId],
-              );
-              await ref.read(sessionRepositoryProvider).createSession(newSession);
-              if (!ctx.mounted) return;
-              Navigator.pop(ctx);
-              _loadSessions();
-            },
-            child: const Text('Schedule', style: TextStyle(fontWeight: FontWeight.bold)),
+          ],
+        ),
+      ),
+    ).whenComplete(() {
+      titleCtrl.dispose();
+      subCtrl.dispose();
+    });
+  }
+}
+
+class _SessionCard extends StatelessWidget {
+  final SessionModel session;
+  final bool isParticipant;
+  final bool isHost;
+  final VoidCallback onJoinSession;
+  final VoidCallback onJoinMeeting;
+
+  const _SessionCard({
+    required this.session,
+    required this.isParticipant,
+    required this.isHost,
+    required this.onJoinSession,
+    required this.onJoinMeeting,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final text = Theme.of(context).textTheme;
+    final now = DateTime.now();
+    // Joinable from 5 minutes before start until 24 hours after.
+    final isLiveWindow = now.isAfter(session.date.subtract(const Duration(minutes: 5))) &&
+        now.isBefore(session.date.add(const Duration(hours: 24)));
+    final isLive = now.isAfter(session.date) && isLiveWindow;
+    final until = session.date.difference(now);
+
+    String countdown() {
+      if (isLive) return 'Live now';
+      if (until.inDays >= 1) return 'In ${until.inDays} day${until.inDays == 1 ? '' : 's'}';
+      if (until.inHours >= 1) return 'In ${until.inHours} h ${until.inMinutes % 60} min';
+      return 'In ${until.inMinutes.clamp(0, 59)} min';
+    }
+
+    return GlassCard(
+      margin: const EdgeInsets.only(bottom: 14),
+      padding: const EdgeInsets.all(16),
+      glow: isLive && isParticipant,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              // Calendar tile
+              Container(
+                width: 56,
+                padding: const EdgeInsets.symmetric(vertical: 8),
+                decoration: BoxDecoration(
+                  gradient: isLive ? AppTheme.warmGradient : AppTheme.brandGradient,
+                  borderRadius: BorderRadius.circular(16),
+                ),
+                child: Column(
+                  children: [
+                    Text(DateFormat('MMM').format(session.date).toUpperCase(),
+                        style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: Colors.white70)),
+                    Text(DateFormat('d').format(session.date),
+                        style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w800, color: Colors.white)),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(session.title,
+                        style: text.titleMedium?.copyWith(fontWeight: FontWeight.w800),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis),
+                    const SizedBox(height: 4),
+                    Text(DateFormat('EEEE · h:mm a').format(session.date),
+                        style: text.bodySmall?.copyWith(color: AppTheme.textMuted)),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Wrap(spacing: 6, runSpacing: 6, children: [
+            TagChip(label: session.subject, color: AppTheme.secondaryTeal),
+            TagChip(
+              label: countdown(),
+              color: isLive ? AppTheme.accentNeon : AppTheme.primaryBlue,
+              icon: isLive ? Icons.circle : Icons.schedule_rounded,
+            ),
+            if (isHost) const TagChip(label: 'Host', color: AppTheme.warning, icon: Icons.star_rounded),
+          ]),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              const Icon(Icons.groups_rounded, size: 18, color: AppTheme.textMuted),
+              const SizedBox(width: 6),
+              Text('${session.participants.length} attending', style: text.bodySmall?.copyWith(fontWeight: FontWeight.w700)),
+              const Spacer(),
+              if (!isParticipant)
+                FilledButton.icon(
+                  onPressed: onJoinSession,
+                  icon: const Icon(Icons.how_to_reg_rounded, size: 18),
+                  label: const Text('Register'),
+                )
+              else if (isLiveWindow)
+                FilledButton.icon(
+                  style: FilledButton.styleFrom(backgroundColor: AppTheme.success, foregroundColor: AppTheme.ink),
+                  onPressed: onJoinMeeting,
+                  icon: const Icon(Icons.videocam_rounded, size: 18),
+                  label: const Text('Join meeting'),
+                )
+              else
+                const TagChip(label: 'Registered', color: AppTheme.success, icon: Icons.check_rounded),
+            ],
           ),
         ],
       ),

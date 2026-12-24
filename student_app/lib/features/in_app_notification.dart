@@ -1,104 +1,93 @@
 import 'dart:async';
-import 'dart:ui';
+import 'dart:ui' show ImageFilter;
 import 'package:flutter/material.dart';
 import '../core/theme.dart';
 
+/// Glass banner that drops in from the top while the app is open.
+///
+/// Each banner owns its own overlay entry and removes only that entry. The old
+/// version shared one `_currentOverlay` field, so a banner finishing its exit
+/// animation could remove the *next* banner and leak its own entry.
 class InAppNotificationManager {
-  static OverlayEntry? _currentOverlay;
-  static Timer? _dismissTimer;
-  static GlobalKey<_NotificationBannerState> _bannerKey = GlobalKey<_NotificationBannerState>();
+  static _BannerHandle? _current;
 
   static void show({
     required BuildContext context,
     required String title,
     required String body,
     required VoidCallback onTap,
+    IconData icon = Icons.chat_bubble_rounded,
   }) {
-    _dismissTimer?.cancel();
-    final overlayState = Overlay.of(context);
-    
-    // If an overlay is already present, animate it out first, then show the new one
-    if (_currentOverlay != null) {
-      final state = _bannerKey.currentState;
-      if (state != null) {
-        state.dismiss().then((_) {
-          _createAndInsert(overlayState, title, body, onTap);
-        });
-        return;
-      } else {
-        _currentOverlay?.remove();
-        _currentOverlay = null;
-      }
+    final overlay = Overlay.maybeOf(context, rootOverlay: true);
+    if (overlay == null) return;
+
+    // Slide the previous banner away; it cleans itself up when done.
+    _current?.dismiss();
+
+    final handle = _BannerHandle();
+    final key = GlobalKey<_NotificationBannerState>();
+    late final OverlayEntry entry;
+
+    void remove() {
+      handle.timer?.cancel();
+      if (entry.mounted) entry.remove();
+      if (identical(_current, handle)) _current = null;
     }
 
-    _createAndInsert(overlayState, title, body, onTap);
-  }
-
-  static void _createAndInsert(
-    OverlayState overlayState,
-    String title,
-    String body,
-    VoidCallback onTap,
-  ) {
-    _bannerKey = GlobalKey<_NotificationBannerState>();
-    
-    _currentOverlay = OverlayEntry(
-      builder: (context) {
-        return _NotificationBanner(
-          key: _bannerKey,
-          title: title,
-          body: body,
-          onTap: () {
-            final state = _bannerKey.currentState;
-            if (state != null) {
-              state.dismiss().then((_) {
-                _currentOverlay?.remove();
-                _currentOverlay = null;
-                onTap();
-              });
-            } else {
-              _currentOverlay?.remove();
-              _currentOverlay = null;
-              onTap();
-            }
-          },
-          onDismiss: () {
-            _currentOverlay?.remove();
-            _currentOverlay = null;
-          },
-        );
-      },
+    entry = OverlayEntry(
+      builder: (_) => _NotificationBanner(
+        key: key,
+        title: title,
+        body: body,
+        icon: icon,
+        onTap: () async {
+          await handle.dismiss();
+          onTap();
+        },
+        onDismissed: remove,
+      ),
     );
 
-    overlayState.insert(_currentOverlay!);
+    handle
+      ..key = key
+      ..removeNow = remove
+      ..timer = Timer(const Duration(seconds: 4), () => handle.dismiss());
 
-    _dismissTimer = Timer(const Duration(seconds: 4), () {
-      final state = _bannerKey.currentState;
-      if (state != null) {
-        state.dismiss().then((_) {
-          _currentOverlay?.remove();
-          _currentOverlay = null;
-        });
-      } else {
-        _currentOverlay?.remove();
-        _currentOverlay = null;
-      }
-    });
+    _current = handle;
+    overlay.insert(entry);
+  }
+}
+
+class _BannerHandle {
+  GlobalKey<_NotificationBannerState>? key;
+  VoidCallback? removeNow;
+  Timer? timer;
+
+  Future<void> dismiss() async {
+    timer?.cancel();
+    final state = key?.currentState;
+    if (state != null) {
+      await state.dismiss();
+    } else {
+      removeNow?.call();
+    }
   }
 }
 
 class _NotificationBanner extends StatefulWidget {
   final String title;
   final String body;
+  final IconData icon;
   final VoidCallback onTap;
-  final VoidCallback onDismiss;
+  final VoidCallback onDismissed;
 
   const _NotificationBanner({
     super.key,
     required this.title,
     required this.body,
+    required this.icon,
     required this.onTap,
-    required this.onDismiss,
+    required this.onDismissed,
   });
 
   @override
@@ -106,34 +95,34 @@ class _NotificationBanner extends StatefulWidget {
 }
 
 class _NotificationBannerState extends State<_NotificationBanner> with SingleTickerProviderStateMixin {
-  late final AnimationController _controller;
-  late final Animation<Offset> _offsetAnimation;
-  bool _isDismissing = false;
+  late final AnimationController _controller = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 420),
+    reverseDuration: const Duration(milliseconds: 240),
+  );
+  late final Animation<Offset> _slide = Tween<Offset>(begin: const Offset(0, -1.4), end: Offset.zero)
+      .animate(CurvedAnimation(parent: _controller, curve: Curves.easeOutBack, reverseCurve: Curves.easeIn));
+  late final Animation<double> _fade = CurvedAnimation(parent: _controller, curve: const Interval(0, 0.6));
+  Future<void>? _dismissing;
 
   @override
   void initState() {
     super.initState();
-    _controller = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 300),
-    );
-    _offsetAnimation = Tween<Offset>(
-      begin: const Offset(0, -1.5),
-      end: Offset.zero,
-    ).animate(CurvedAnimation(parent: _controller, curve: Curves.easeOutBack));
-
     _controller.forward();
   }
 
-  Future<void> dismiss() async {
-    if (_isDismissing) return;
+  /// Safe to call more than once: later calls wait for the same exit.
+  Future<void> dismiss() => _dismissing ??= _runDismiss();
+
+  Future<void> _runDismiss() async {
     if (mounted) {
-      setState(() {
-        _isDismissing = true;
-      });
-      await _controller.reverse();
+      try {
+        await _controller.reverse().orCancel;
+      } on TickerCanceled {
+        // Widget went away mid-animation; just clean up.
+      }
     }
-    widget.onDismiss();
+    widget.onDismissed();
   }
 
   @override
@@ -148,80 +137,83 @@ class _NotificationBannerState extends State<_NotificationBanner> with SingleTic
       child: Align(
         alignment: Alignment.topCenter,
         child: SlideTransition(
-          position: _offsetAnimation,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-            child: Material(
-              color: Colors.transparent,
-              child: GestureDetector(
-                onTap: widget.onTap,
-                onVerticalDragUpdate: (details) {
-                  if (details.primaryDelta! < -4) {
-                    dismiss();
-                  }
-                },
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(20),
-                  child: BackdropFilter(
-                    filter: ImageFilter.blur(sigmaX: 10, sigmaY: 10),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFF1E293B).withValues(alpha: 0.85), // slate 800 glass
-                        borderRadius: BorderRadius.circular(20),
-                        border: Border.all(
-                          color: Colors.white.withValues(alpha: 0.15),
-                          width: 1,
+          position: _slide,
+          child: FadeTransition(
+            opacity: _fade,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(14, 10, 14, 0),
+              child: Material(
+                type: MaterialType.transparency,
+                child: GestureDetector(
+                  onTap: widget.onTap,
+                  onVerticalDragEnd: (details) {
+                    if ((details.primaryVelocity ?? 0) < -150) dismiss();
+                  },
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 520),
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(22),
+                      child: BackdropFilter(
+                        filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+                        child: Container(
+                          padding: const EdgeInsets.fromLTRB(12, 12, 8, 12),
+                          decoration: BoxDecoration(
+                            color: AppTheme.inkSoft.withValues(alpha: 0.78),
+                            borderRadius: BorderRadius.circular(22),
+                            border: Border.all(color: Colors.white.withValues(alpha: 0.14)),
+                            boxShadow: [
+                              BoxShadow(
+                                color: AppTheme.primaryBlue.withValues(alpha: 0.28),
+                                blurRadius: 24,
+                                offset: const Offset(0, 8),
+                              ),
+                            ],
+                          ),
+                          child: Row(
+                            children: [
+                              Container(
+                                width: 38,
+                                height: 38,
+                                decoration: const BoxDecoration(
+                                  gradient: AppTheme.brandGradient,
+                                  shape: BoxShape.circle,
+                                ),
+                                child: Icon(widget.icon, color: Colors.white, size: 18),
+                              ),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Text(
+                                      widget.title,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        color: AppTheme.textPrimary,
+                                        fontWeight: FontWeight.w700,
+                                        fontSize: 14,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      widget.body,
+                                      maxLines: 2,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(color: AppTheme.textMuted, fontSize: 12.5),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              IconButton(
+                                tooltip: 'Dismiss',
+                                icon: const Icon(Icons.close_rounded, color: AppTheme.textMuted, size: 18),
+                                onPressed: dismiss,
+                              ),
+                            ],
+                          ),
                         ),
-                        boxShadow: [
-                          BoxShadow(
-                            color: Colors.black.withValues(alpha: 0.25),
-                            blurRadius: 12,
-                            offset: const Offset(0, 6),
-                          )
-                        ],
-                      ),
-                      child: Row(
-                        children: [
-                          CircleAvatar(
-                            radius: 18,
-                            backgroundColor: AppTheme.primaryBlue.withValues(alpha: 0.25),
-                            child: const Icon(Icons.chat_bubble_outline, color: AppTheme.secondaryTeal, size: 18),
-                          ),
-                          const SizedBox(width: 12),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Text(
-                                  widget.title,
-                                  style: const TextStyle(
-                                    color: Colors.white,
-                                    fontWeight: FontWeight.bold,
-                                    fontSize: 14,
-                                  ),
-                                ),
-                                const SizedBox(height: 2),
-                                Text(
-                                  widget.body,
-                                  style: const TextStyle(
-                                    color: Colors.white70,
-                                    fontSize: 12,
-                                  ),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                ),
-                              ],
-                            ),
-                          ),
-                          IconButton(
-                            icon: const Icon(Icons.close, color: Colors.white60, size: 16),
-                            padding: EdgeInsets.zero,
-                            constraints: const BoxConstraints(),
-                            onPressed: dismiss,
-                          ),
-                        ],
                       ),
                     ),
                   ),

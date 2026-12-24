@@ -1,84 +1,74 @@
-import 'dart:io';
+import 'dart:convert';
+import 'dart:math';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
-import 'dart:convert';
 
+/// Admin uploads to Cloudinary with the same unsigned preset as the student
+/// app. The file picker gives us bytes on every platform, so this works from
+/// bytes only (the old version cast to `File` off the web and crashed).
 class CloudinaryService {
-  static const String cloudName = 'dbysov7of';
-  static const String uploadPreset = 'studysync_upload';
+  static const String cloudName = String.fromEnvironment(
+    'CLOUDINARY_CLOUD_NAME',
+    defaultValue: 'dbysov7of',
+  );
+  static const String uploadPreset = String.fromEnvironment(
+    'CLOUDINARY_UPLOAD_PRESET',
+    defaultValue: 'studysync_upload',
+  );
 
-  // Upload profile picture — works on Web + Mobile
-  static Future<String> uploadImage(dynamic imageFile) async {
-    final url = Uri.parse(
-      'https://api.cloudinary.com/v1_1/$cloudName/image/upload',
-    );
+  static final Random _random = Random.secure();
 
-    if (kIsWeb) {
-      // Web: imageFile is Uint8List
-      final bytes = imageFile as Uint8List;
-      final base64Image = base64Encode(bytes);
-      final response = await http.post(url, body: {
-        'file': 'data:image/jpeg;base64,$base64Image',
-        'upload_preset': uploadPreset,
-        'folder': 'profile_pictures',
-      });
-      final data = jsonDecode(response.body);
-      if (response.statusCode == 200) return data['secure_url'];
-      throw Exception('Upload failed: ${data['error']['message']}');
-    } else {
-      // Mobile: imageFile is File
-      final file = imageFile as File;
-      final request = http.MultipartRequest('POST', url)
-        ..fields['upload_preset'] = uploadPreset
-        ..fields['folder'] = 'profile_pictures'
-        ..files.add(await http.MultipartFile.fromPath(
-          'file', 
-          file.path, 
-          filename: file.path.split(RegExp(r'[/\\]')).last,
-        ));
-
-      final response = await request.send();
-      final body = await response.stream.bytesToString();
-      final data = jsonDecode(body);
-      if (response.statusCode == 200) return data['secure_url'];
-      throw Exception('Upload failed: ${data['error']['message']}');
-    }
+  static String _uniquePublicId(String fileName) {
+    final base = fileName.split(RegExp(r'[/\\]')).last;
+    final dot = base.lastIndexOf('.');
+    final stem = (dot > 0 ? base.substring(0, dot) : base)
+        .replaceAll(RegExp(r'[^A-Za-z0-9_-]+'), '_');
+    final ext = dot > 0 ? base.substring(dot) : '';
+    final token = List.generate(6, (_) => _random.nextInt(36).toRadixString(36)).join();
+    final safeStem = stem.isEmpty ? 'file' : (stem.length > 60 ? stem.substring(0, 60) : stem);
+    return '${safeStem}_${DateTime.now().millisecondsSinceEpoch}_$token$ext';
   }
 
-  // Upload PDF/file for notes — works on Web + Mobile
-  static Future<String> uploadFile(dynamic file, String fileName) async {
-    final url = Uri.parse(
-      'https://api.cloudinary.com/v1_1/$cloudName/raw/upload',
-    );
+  static Future<String> _upload({
+    required Uint8List bytes,
+    required String fileName,
+    required String resourceType,
+    required String folder,
+  }) async {
+    if (bytes.isEmpty) throw Exception('The selected file is empty.');
+    final url = Uri.parse('https://api.cloudinary.com/v1_1/$cloudName/$resourceType/upload');
+    final request = http.MultipartRequest('POST', url)
+      ..fields['upload_preset'] = uploadPreset
+      ..fields['folder'] = folder
+      ..fields['public_id'] = _uniquePublicId(fileName)
+      ..files.add(http.MultipartFile.fromBytes(
+        'file',
+        bytes,
+        filename: fileName.split(RegExp(r'[/\\]')).last,
+      ));
 
-    if (kIsWeb) {
-      final bytes = file as Uint8List;
-      final base64File = base64Encode(bytes);
-      final response = await http.post(url, body: {
-        'file': 'data:application/octet-stream;base64,$base64File',
-        'upload_preset': uploadPreset,
-        'folder': 'notes',
-      });
-      final data = jsonDecode(response.body);
-      if (response.statusCode == 200) return data['secure_url'];
-      throw Exception('Upload failed: ${data['error']['message']}');
-    } else {
-      final f = file as File;
-      final request = http.MultipartRequest('POST', url)
-        ..fields['upload_preset'] = uploadPreset
-        ..fields['folder'] = 'notes'
-        ..fields['public_id'] = fileName.split(RegExp(r'[/\\]')).last
-        ..files.add(await http.MultipartFile.fromPath(
-          'file', 
-          f.path,
-          filename: f.path.split(RegExp(r'[/\\]')).last,
-        ));
+    final response = await request.send().timeout(const Duration(minutes: 5));
+    final body = await response.stream.bytesToString();
+    Map<String, dynamic> data = const {};
+    try {
+      data = jsonDecode(body) as Map<String, dynamic>;
+    } catch (_) {}
 
-      final response = await request.send();
-      final body = await response.stream.bytesToString();
-      final data = jsonDecode(body);
-      if (response.statusCode == 200) return data['secure_url'];
-      throw Exception('Upload failed: ${data['error']['message']}');
+    if (response.statusCode == 200 || response.statusCode == 201) {
+      final secureUrl = data['secure_url'] as String?;
+      if (secureUrl != null && secureUrl.isNotEmpty) return secureUrl;
+      throw Exception('Upload finished but no file link came back.');
     }
+    final error = data['error'];
+    throw Exception('Upload failed: ${error is Map ? error['message'] : response.reasonPhrase}');
   }
+
+  static Future<String> uploadImage(Uint8List bytes, [String fileName = 'image.jpg']) =>
+      _upload(bytes: bytes, fileName: fileName, resourceType: 'image', folder: 'profile_pictures');
+
+  static Future<String> uploadEvidence(Uint8List bytes, String fileName) =>
+      _upload(bytes: bytes, fileName: fileName, resourceType: 'image', folder: 'report_evidence');
+
+  static Future<String> uploadFile(Uint8List bytes, String fileName) =>
+      _upload(bytes: bytes, fileName: fileName, resourceType: 'raw', folder: 'notes');
 }

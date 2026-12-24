@@ -5,72 +5,49 @@ import 'package:firebase_auth/firebase_auth.dart';
 import '../domain/repositories.dart';
 import '../data/repositories_impl.dart';
 
-/// Always uses Firebase — mock mode has been removed.
-final useFirebaseProvider = Provider<bool>((ref) => true);
+final authRepositoryProvider = Provider<AuthRepository>((ref) => FirebaseAuthRepository());
+final userRepositoryProvider = Provider<UserRepository>((ref) => FirebaseUserRepository());
+final groupRepositoryProvider = Provider<GroupRepository>((ref) => FirebaseGroupRepository());
+final sessionRepositoryProvider = Provider<SessionRepository>((ref) => FirebaseSessionRepository());
+final chatRepositoryProvider = Provider<ChatRepository>((ref) => FirebaseChatRepository());
+final noteRepositoryProvider = Provider<NoteRepository>((ref) => FirebaseNoteRepository());
+final reportRepositoryProvider = Provider<ReportRepository>((ref) => FirebaseReportRepository());
 
-final authRepositoryProvider = Provider<AuthRepository>((ref) {
-  final useFirebase = ref.watch(useFirebaseProvider);
-  return useFirebase ? FirebaseAuthRepository() : MockAuthRepository();
-});
-
-final userRepositoryProvider = Provider<UserRepository>((ref) {
-  final useFirebase = ref.watch(useFirebaseProvider);
-  return useFirebase ? FirebaseUserRepository() : MockUserRepository();
-});
-
-final groupRepositoryProvider = Provider<GroupRepository>((ref) {
-  final useFirebase = ref.watch(useFirebaseProvider);
-  return useFirebase ? FirebaseGroupRepository() : MockGroupRepository();
-});
-
-final sessionRepositoryProvider = Provider<SessionRepository>((ref) {
-  final useFirebase = ref.watch(useFirebaseProvider);
-  return useFirebase ? FirebaseSessionRepository() : MockSessionRepository();
-});
-
-final chatRepositoryProvider = Provider<ChatRepository>((ref) {
-  final useFirebase = ref.watch(useFirebaseProvider);
-  return useFirebase ? FirebaseChatRepository() : MockChatRepository();
-});
-
-final noteRepositoryProvider = Provider<NoteRepository>((ref) {
-  final useFirebase = ref.watch(useFirebaseProvider);
-  return useFirebase ? FirebaseNoteRepository() : MockNoteRepository();
-});
-
-final reportRepositoryProvider = Provider<ReportRepository>((ref) {
-  final useFirebase = ref.watch(useFirebaseProvider);
-  return useFirebase ? FirebaseReportRepository() : MockReportRepository();
-});
-
-// Auth state stream provider
+/// Auth state stream (null when signed out).
 final authStateProvider = StreamProvider<UserModel?>((ref) {
-  final authRepo = ref.watch(authRepositoryProvider);
-  return authRepo.onAuthStateChanged;
+  return ref.watch(authRepositoryProvider).onAuthStateChanged;
 });
 
-// Real-time current user document stream provider (resolves H-3)
+/// Live copy of the signed-in user's profile document, so edits (name, photo,
+/// subjects) show up everywhere immediately. Signs the user out if an admin
+/// suspends the account while the app is open.
 final currentUserStreamProvider = StreamProvider<UserModel?>((ref) {
-  final authState = ref.watch(authStateProvider).valueOrNull;
-  if (authState == null) return Stream.value(null);
+  final authUser = ref.watch(authStateProvider).valueOrNull;
+  if (authUser == null) return Stream.value(null);
 
   return FirebaseFirestore.instance
       .collection('users')
-      .doc(authState.id)
+      .doc(authUser.id)
       .snapshots()
       .map((doc) {
-        if (!doc.exists) return authState;
-        if (doc.data()?['suspended'] == true) {
-          FirebaseAuth.instance.signOut();
-          return null;
-        }
-        return UserModel.fromMap(doc.data()!, authState.id);
-      });
+    final data = doc.data();
+    if (data == null) return authUser;
+    if (isSuspensionActive(data)) {
+      FirebaseAuth.instance.signOut();
+      return null;
+    }
+    return UserModel.fromMap(data, authUser.id);
+  });
 });
 
 final currentUserProvider = Provider<UserModel?>((ref) {
-  return ref.watch(currentUserStreamProvider).valueOrNull;
+  return ref.watch(currentUserStreamProvider).valueOrNull ?? ref.watch(authStateProvider).valueOrNull;
 });
 
-// Selected chat partner / group provider
+/// The signed-in user's id, or an empty string.
+final currentUserIdProvider = Provider<String>((ref) {
+  return ref.watch(currentUserProvider)?.id ?? FirebaseAuth.instance.currentUser?.uid ?? '';
+});
+
+/// Selected chat partner / group provider
 final currentChatRecipientProvider = StateProvider<String?>((ref) => null);

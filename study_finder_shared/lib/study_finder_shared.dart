@@ -1,7 +1,69 @@
-/// Core shared models, schemas, and values for the StudyFinder platform.
-library study_finder_shared;
+/// Core shared models, schemas, and helpers for the Meetra platform.
+library;
 
 import 'dart:convert';
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Parsing helpers shared by every model and both apps.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Converts any timestamp-like value stored in Firestore into a [DateTime].
+///
+/// Handles ISO-8601 strings, [DateTime], milliseconds since epoch and
+/// Firestore `Timestamp` objects (which expose `toDate()`). This package does
+/// not depend on `cloud_firestore`, so the Timestamp case is handled
+/// dynamically. Returns `null` when the value cannot be understood.
+DateTime? parseDateTimeValue(dynamic value) {
+  if (value == null) return null;
+  if (value is DateTime) return value;
+  if (value is String) return DateTime.tryParse(value);
+  if (value is int) return DateTime.fromMillisecondsSinceEpoch(value);
+  try {
+    final converted = (value as dynamic).toDate();
+    if (converted is DateTime) return converted;
+  } catch (_) {
+    // Not a Timestamp-like object.
+  }
+  return null;
+}
+
+/// Reads a list of strings from a loosely-typed Firestore value.
+///
+/// Items that are maps (for example admin warnings stored as
+/// `{reason, date, evidenceUrl}`) are reduced to their `reason`/`text` field so
+/// that a single unexpected shape can never crash the whole model.
+List<String> parseStringList(dynamic value) {
+  if (value is! List) return <String>[];
+  final result = <String>[];
+  for (final item in value) {
+    if (item == null) continue;
+    if (item is String) {
+      result.add(item);
+    } else if (item is Map) {
+      final text = item['reason'] ?? item['text'] ?? item['message'];
+      result.add(text?.toString() ?? item.toString());
+    } else {
+      result.add(item.toString());
+    }
+  }
+  return result;
+}
+
+/// Returns `true` when a user document describes an account that is
+/// currently suspended. Temporary bans stop counting once `suspendedUntil`
+/// has passed, so users are not locked out forever by a 7-day ban.
+bool isSuspensionActive(Map<String, dynamic>? data, {DateTime? now}) {
+  if (data == null || data['suspended'] != true) return false;
+  final until = parseDateTimeValue(data['suspendedUntil']);
+  if (until == null) return true;
+  return (now ?? DateTime.now()).isBefore(until);
+}
+
+/// Builds the deterministic chat room id for a one-to-one conversation.
+String directChatRoomId(String userA, String userB) {
+  final ids = [userA, userB]..sort();
+  return '${ids[0]}_${ids[1]}';
+}
 
 /// Represents a student/user profile in the system.
 class UserModel {
@@ -82,12 +144,12 @@ class UserModel {
       email: map['email'] ?? '',
       university: map['university'] ?? '',
       semester: map['semester'] ?? '',
-      subjects: List<String>.from(map['subjects'] ?? []),
+      subjects: parseStringList(map['subjects']),
       profileImage: map['profileImage'] ?? '',
       studyGoals: map['studyGoals'] ?? '',
       availability: map['availability'] ?? '',
-      suspended: map['suspended'] as bool?,
-      warnings: map['warnings'] != null ? List<String>.from(map['warnings']) : null,
+      suspended: map['suspended'] is bool ? map['suspended'] as bool : null,
+      warnings: map['warnings'] != null ? parseStringList(map['warnings']) : null,
     );
   }
 
@@ -162,8 +224,8 @@ class GroupModel {
       subject: map['subject'] ?? '',
       semester: map['semester'] ?? '',
       createdBy: map['createdBy'] ?? '',
-      members: List<String>.from(map['members'] ?? []),
-      pendingMembers: List<String>.from(map['pendingMembers'] ?? []),
+      members: parseStringList(map['members']),
+      pendingMembers: parseStringList(map['pendingMembers']),
     );
   }
 
@@ -221,23 +283,14 @@ class SessionModel {
   }
 
   factory SessionModel.fromMap(Map<String, dynamic> map, String documentId) {
-    DateTime parsedDate;
-    if (map['date'] != null) {
-      try {
-        parsedDate = DateTime.parse(map['date']);
-      } catch (_) {
-        parsedDate = DateTime.now();
-      }
-    } else {
-      parsedDate = DateTime.now();
-    }
+    final parsedDate = parseDateTimeValue(map['date']) ?? DateTime.now();
     return SessionModel(
       id: documentId,
       title: map['title'] ?? '',
       subject: map['subject'] ?? '',
       date: parsedDate,
       createdBy: map['createdBy'] ?? '',
-      participants: List<String>.from(map['participants'] ?? []),
+      participants: parseStringList(map['participants']),
     );
   }
 
@@ -295,36 +348,16 @@ class MessageModel {
   }
 
   factory MessageModel.fromMap(Map<String, dynamic> map, String documentId) {
-    DateTime parsedTime;
-    final ts = map['timestamp'];
-    if (ts != null) {
-      if (ts is String) {
-        try {
-          parsedTime = DateTime.parse(ts);
-        } catch (_) {
-          parsedTime = DateTime.now();
-        }
-      } else {
-        try {
-          parsedTime = (ts as dynamic).toDateTime();
-        } catch (_) {
-          try {
-            parsedTime = ts as DateTime;
-          } catch (_) {
-            parsedTime = DateTime.now();
-          }
-        }
-      }
-    } else {
-      parsedTime = DateTime.now();
-    }
+    // A pending server timestamp is null on the local snapshot; treat it as
+    // "now" so the optimistic message sorts to the bottom.
+    final parsedTime = parseDateTimeValue(map['timestamp']) ?? DateTime.now();
     return MessageModel(
       id: documentId,
       senderId: map['senderId'] ?? '',
       receiverId: map['receiverId'] ?? '',
       message: map['message'] ?? '',
       timestamp: parsedTime,
-      deletedFor: List<String>.from(map['deletedFor'] ?? []),
+      deletedFor: parseStringList(map['deletedFor']),
     );
   }
 
@@ -412,9 +445,7 @@ class NoteModel {
       semester: map['semester'] ?? '',
       teacher: map['teacher'] ?? '',
       groupId: map['groupId'] ?? '',
-      uploadedAt: map['uploadedAt'] != null 
-          ? DateTime.tryParse(map['uploadedAt']) 
-          : DateTime.now(),
+      uploadedAt: parseDateTimeValue(map['uploadedAt']),
     );
   }
 

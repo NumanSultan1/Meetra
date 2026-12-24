@@ -2,11 +2,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:file_picker/file_picker.dart';
-import '../core/cloudinary_service.dart';
-import '../core/theme.dart';
-import 'package:intl/intl.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:study_finder_shared/study_finder_shared.dart';
-import 'package:url_launcher/url_launcher.dart';
+import '../core/cloudinary_service.dart';
 import '../core/providers.dart';
 import '../core/theme.dart';
 
@@ -40,7 +38,7 @@ class _AdminLoginScreenState extends ConsumerState<AdminLoginScreen> {
 
   Future<void> _login() async {
     final email = _emailCtrl.text.trim();
-    final pass = _passCtrl.text.trim();
+    final pass = _passCtrl.text; // never trim passwords
     if (email.isEmpty || pass.isEmpty) {
       setState(() => _error = 'Please enter email and password.');
       return;
@@ -49,6 +47,15 @@ class _AdminLoginScreenState extends ConsumerState<AdminLoginScreen> {
     try {
       await ref.read(adminAuthServiceProvider).login(email, pass);
       // AdminAuthGate in main.dart watches auth state and navigates automatically.
+    } on FirebaseAuthException catch (e) {
+      if (mounted) {
+        setState(() => _error = switch (e.code) {
+              'invalid-credential' || 'wrong-password' || 'user-not-found' => 'Email or password is incorrect.',
+              'too-many-requests' => 'Too many attempts. Please wait and try again.',
+              'network-request-failed' => 'No internet connection.',
+              _ => e.message ?? 'Sign-in failed (${e.code}).',
+            });
+      }
     } on Exception catch (e) {
       if (mounted) {
         setState(() => _error = e.toString().replaceFirst('Exception: ', ''));
@@ -68,16 +75,16 @@ class _AdminLoginScreenState extends ConsumerState<AdminLoginScreen> {
             child: Column(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
-                const Icon(Icons.admin_panel_settings,
-                    size: 72, color: AppTheme.primaryBlue),
-                const SizedBox(height: 16),
-                const Text('Admin Console',
-                    style: TextStyle(
-                        fontSize: 32, fontWeight: FontWeight.bold)),
-                const Text('StudyFinder Management Portal',
-                    style: TextStyle(color: Colors.grey)),
+                const FadeSlideIn(child: MeetraLogoMark(size: 84)),
+                const SizedBox(height: 18),
+                const Text('Admin console',
+                    style: TextStyle(fontSize: 32, fontWeight: FontWeight.bold)),
+                const Text('Meetra moderation & insights',
+                    style: TextStyle(color: AppTheme.textMuted)),
                 const SizedBox(height: 40),
-                GlassCard(
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 440),
+                  child: GlassCard(
                   child: Column(
                     children: [
                       TextField(
@@ -121,9 +128,8 @@ class _AdminLoginScreenState extends ConsumerState<AdminLoginScreen> {
                           ),
                           onPressed: _loading ? null : _login,
                           child: _loading
-                              ? const CircularProgressIndicator(
-                                  color: Colors.white)
-                              : const Text('Login to Admin Console',
+                              ? const MeetraLoader.small()
+                              : const Text('Sign in',
                                   style: TextStyle(
                                       fontSize: 16,
                                       fontWeight: FontWeight.bold)),
@@ -131,6 +137,7 @@ class _AdminLoginScreenState extends ConsumerState<AdminLoginScreen> {
                       ),
                     ],
                   ),
+                ),
                 ),
               ],
             ),
@@ -172,36 +179,51 @@ class _AdminDashboardState extends ConsumerState<AdminDashboard> {
   Future<void> _refresh() async {
     setState(() => _isLoading = true);
     final svc = ref.read(adminServiceProvider);
-    final results = await Future.wait([
-      svc.getUserCount(),
-      svc.getGroupCount(),
-      svc.getSessionCount(),
-      svc.getUsers(),
-      svc.getGroups(),
-      svc.getReports(),
-      svc.getNotes(),
-      svc.getSessions(),
-    ]);
-    if (!mounted) return;
-    setState(() {
-      _totalUsers = results[0] as int;
-      _totalGroups = results[1] as int;
-      _totalSessions = results[2] as int;
-      _users = results[3] as List<UserModel>;
-      _groups = results[4] as List<GroupModel>;
-      _reports = results[5] as List<ReportModel>;
-      _notes = results[6] as List<NoteModel>;
-      _sessions = results[7] as List<SessionModel>;
-      _isLoading = false;
-    });
+    try {
+      final results = await Future.wait([
+        svc.getUserCount(),
+        svc.getGroupCount(),
+        svc.getSessionCount(),
+        svc.getUsers(),
+        svc.getGroups(),
+        svc.getReports(),
+        svc.getNotes(),
+        svc.getSessions(),
+      ]);
+      if (!mounted) return;
+      setState(() {
+        _totalUsers = results[0] as int;
+        _totalGroups = results[1] as int;
+        _totalSessions = results[2] as int;
+        _users = results[3] as List<UserModel>;
+        _groups = results[4] as List<GroupModel>;
+        _reports = results[5] as List<ReportModel>;
+        _notes = results[6] as List<NoteModel>;
+        _sessions = results[7] as List<SessionModel>;
+        _isLoading = false;
+      });
+    } catch (e) {
+      // Without this the spinner stayed forever on any Firestore error.
+      if (!mounted) return;
+      setState(() => _isLoading = false);
+      showMeetraSnack(context, 'Could not load data: $e', type: SnackType.error);
+    }
   }
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
+    return AuroraBackground(
+      intensity: 0.7,
+      child: Scaffold(
+      backgroundColor: Colors.transparent,
       appBar: AppBar(
-        title: const Text('StudyFinder Admin Console',
-            style: TextStyle(fontWeight: FontWeight.bold)),
+        title: const Row(
+          children: [
+            MeetraLogoMark(size: 34),
+            SizedBox(width: 12),
+            Text('Meetra Admin', style: TextStyle(fontWeight: FontWeight.bold)),
+          ],
+        ),
         actions: [
           IconButton(
               icon: const Icon(Icons.refresh), onPressed: _refresh),
@@ -214,7 +236,7 @@ class _AdminDashboardState extends ConsumerState<AdminDashboard> {
           ),
         ],
       ),
-      body: RadialBackground(
+      body: SafeArea(
         child: Padding(
           padding: const EdgeInsets.all(16),
           child: LayoutBuilder(
@@ -227,6 +249,7 @@ class _AdminDashboardState extends ConsumerState<AdminDashboard> {
           ),
         ),
       ),
+    ),
     );
   }
 
@@ -242,7 +265,8 @@ class _AdminDashboardState extends ConsumerState<AdminDashboard> {
           backgroundColor: Colors.transparent,
           selectedIconTheme:
               const IconThemeData(color: AppTheme.primaryBlue),
-          unselectedIconTheme: const IconThemeData(color: Colors.grey),
+          unselectedIconTheme: const IconThemeData(color: AppTheme.textMuted),
+          indicatorColor: AppTheme.primaryBlue.withValues(alpha: 0.25),
           destinations: _navDestinations,
         ),
         const VerticalDivider(thickness: 1, width: 1),
@@ -266,7 +290,8 @@ class _AdminDashboardState extends ConsumerState<AdminDashboard> {
           onTap: (i) => setState(() => _selectedIndex = i),
           type: BottomNavigationBarType.fixed,
           selectedItemColor: AppTheme.primaryBlue,
-          unselectedItemColor: Colors.grey,
+          unselectedItemColor: AppTheme.textMuted,
+          backgroundColor: AppTheme.inkSoft.withValues(alpha: 0.9),
           items: const [
             BottomNavigationBarItem(
                 icon: Icon(Icons.dashboard_outlined), label: 'Stats'),
@@ -327,7 +352,7 @@ class _AdminDashboardState extends ConsumerState<AdminDashboard> {
       ];
 
   Widget _buildContent() {
-    if (_isLoading) return const Center(child: CircularProgressIndicator());
+    if (_isLoading) return const MeetraLoadingView(label: 'Loading platform data…');
     return IndexedStack(
       index: _selectedIndex,
       children: [
@@ -355,15 +380,15 @@ class _AdminDashboardState extends ConsumerState<AdminDashboard> {
             spacing: 12,
             runSpacing: 12,
             children: [
-              _metricCard('Total Users', '$_totalUsers',
-                  Icons.person, Colors.blue),
-              _metricCard('Study Groups', '$_totalGroups',
-                  Icons.group_work, Colors.teal),
-              _metricCard('Sessions Scheduled', '$_totalSessions',
-                  Icons.calendar_today, Colors.indigo),
-              _metricCard('Pending Reports',
+              FadeSlideIn.staggered(index: 0, child: _metricCard('Total users', '$_totalUsers',
+                  Icons.person_rounded, AppTheme.secondaryTeal)),
+              FadeSlideIn.staggered(index: 1, child: _metricCard('Study groups', '$_totalGroups',
+                  Icons.hub_rounded, AppTheme.primaryBlue)),
+              FadeSlideIn.staggered(index: 2, child: _metricCard('Sessions', '$_totalSessions',
+                  Icons.event_rounded, const Color(0xFF5B8CFF))),
+              FadeSlideIn.staggered(index: 3, child: _metricCard('Pending reports',
                   '${_reports.where((r) => r.status == 'pending').length}',
-                  Icons.report_problem, Colors.orange),
+                  Icons.flag_rounded, AppTheme.warning)),
             ],
           ),
         ],
@@ -381,15 +406,23 @@ class _AdminDashboardState extends ConsumerState<AdminDashboard> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Icon(icon, color: color, size: 28),
+            Container(
+              padding: const EdgeInsets.all(8),
+              decoration: BoxDecoration(color: color.withValues(alpha: 0.18), borderRadius: BorderRadius.circular(12)),
+              child: Icon(icon, color: color, size: 24),
+            ),
             const SizedBox(height: 12),
-            Text(title,
-                style:
-                    const TextStyle(fontSize: 13, color: Colors.grey)),
+            Text(title, style: const TextStyle(fontSize: 13, color: AppTheme.textMuted)),
             const SizedBox(height: 4),
-            Text(value,
-                style: const TextStyle(
-                    fontSize: 28, fontWeight: FontWeight.bold)),
+            TweenAnimationBuilder<double>(
+              tween: Tween(begin: 0, end: double.tryParse(value) ?? 0),
+              duration: const Duration(milliseconds: 900),
+              curve: Curves.easeOutCubic,
+              builder: (context, v, _) => Text(
+                double.tryParse(value) == null ? value : v.round().toString(),
+                style: const TextStyle(fontSize: 30, fontWeight: FontWeight.bold),
+              ),
+            ),
           ],
         ),
       ),
@@ -419,14 +452,7 @@ class _AdminDashboardState extends ConsumerState<AdminDashboard> {
                         borderRadius: 16,
                         child: Row(
                           children: [
-                            CircleAvatar(
-                              radius: 24,
-                              backgroundImage: NetworkImage(
-                                user.profileImage.isNotEmpty
-                                    ? user.profileImage
-                                    : 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150',
-                              ),
-                            ),
+                            MeetraAvatar(name: user.name, imageUrl: user.profileImage, radius: 24),
                             const SizedBox(width: 12),
                             Expanded(
                               child: Column(
@@ -439,10 +465,10 @@ class _AdminDashboardState extends ConsumerState<AdminDashboard> {
                                           fontSize: 15)),
                                   Text(user.email,
                                       style: const TextStyle(
-                                          color: Colors.grey, fontSize: 12)),
+                                          color: AppTheme.textMuted, fontSize: 12)),
                                   Text(user.university,
                                       style: const TextStyle(
-                                          color: Colors.grey, fontSize: 12)),
+                                          color: AppTheme.textMuted, fontSize: 12)),
                                 ],
                               ),
                             ),
@@ -561,7 +587,7 @@ class _AdminDashboardState extends ConsumerState<AdminDashboard> {
                                   Text(
                                       '${grp.members.length} members • Created by ${grp.createdBy}',
                                       style: const TextStyle(
-                                          color: Colors.grey,
+                                          color: AppTheme.textMuted,
                                           fontSize: 12)),
                                 ],
                               ),
@@ -667,11 +693,11 @@ class _AdminDashboardState extends ConsumerState<AdminDashboard> {
                             const SizedBox(height: 10),
                             Text('Reported User ID: ${r.reportedUser}',
                                 style: const TextStyle(
-                                    fontSize: 13, color: Colors.grey)),
+                                    fontSize: 13, color: AppTheme.textMuted)),
                             if (r.reportedUserName != null)
                               Text('Name: ${r.reportedUserName}',
                                   style: const TextStyle(
-                                      fontSize: 13, color: Colors.grey)),
+                                      fontSize: 13, color: AppTheme.textMuted)),
                             const SizedBox(height: 4),
                             Text(r.reason,
                                 style: const TextStyle(fontSize: 14)),
@@ -768,7 +794,7 @@ class _AdminDashboardState extends ConsumerState<AdminDashboard> {
                                 children: [
                                   Text(note.title, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
                                   Text('${note.subject} • ${note.semester}', style: const TextStyle(color: AppTheme.secondaryTeal, fontSize: 12)),
-                                  Text('Uploaded by: ${note.uploadedBy}', style: const TextStyle(color: Colors.grey, fontSize: 12)),
+                                  Text('Uploaded by: ${note.uploadedBy}', style: const TextStyle(color: AppTheme.textMuted, fontSize: 12)),
                                 ],
                               ),
                             ),
@@ -821,7 +847,7 @@ class _AdminDashboardState extends ConsumerState<AdminDashboard> {
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
                                   Text(session.subject, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
-                                  Text('${session.participants.length} participants', style: const TextStyle(color: Colors.grey, fontSize: 12)),
+                                  Text('${session.participants.length} participants', style: const TextStyle(color: AppTheme.textMuted, fontSize: 12)),
                                 ],
                               ),
                             ),
@@ -935,7 +961,7 @@ class _AdminDashboardState extends ConsumerState<AdminDashboard> {
                 child: FutureBuilder<List<MessageModel>>(
                   future: ref.read(adminServiceProvider).getMessages(group.id),
                   builder: (context, snapshot) {
-                    if (snapshot.connectionState == ConnectionState.waiting) return const Center(child: CircularProgressIndicator());
+                    if (snapshot.connectionState == ConnectionState.waiting) return const MeetraLoadingView();
                     final msgs = snapshot.data ?? [];
                     if (msgs.isEmpty) return const Center(child: Text('No messages.'));
                     return ListView.builder(
@@ -954,8 +980,8 @@ class _AdminDashboardState extends ConsumerState<AdminDashboard> {
                             icon: const Icon(Icons.delete, color: Colors.red),
                             onPressed: () async {
                               await ref.read(adminServiceProvider).deleteMessage(group.id, m.id);
-                              Navigator.pop(ctx);
-                              ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Message deleted. Refresh chat view to see.')));
+                              if (ctx.mounted) Navigator.pop(ctx);
+                              if (mounted) showMeetraSnack(this.context, 'Message deleted.', type: SnackType.success);
                             },
                           ),
                         );
@@ -1003,17 +1029,17 @@ class _AdminDashboardState extends ConsumerState<AdminDashboard> {
               if (evidenceUrl != null)
                 const Text('Evidence attached.', style: TextStyle(color: Colors.green, fontWeight: FontWeight.bold))
               else if (isUploading)
-                const Center(child: CircularProgressIndicator())
+                const Center(child: MeetraLoader())
               else
                 OutlinedButton.icon(
                   icon: const Icon(Icons.upload_file),
                   label: const Text('Attach Evidence (Optional)'),
                   onPressed: () async {
-                    final result = await FilePicker.platform.pickFiles(type: FileType.image);
+                    final result = await FilePicker.platform.pickFiles(type: FileType.image, withData: true);
                     if (result != null && result.files.single.bytes != null) {
                       setDialogState(() => isUploading = true);
                       try {
-                        final url = await CloudinaryService.uploadFile(result.files.single.bytes!, result.files.single.name);
+                        final url = await CloudinaryService.uploadEvidence(result.files.single.bytes!, result.files.single.name);
                         setDialogState(() {
                           evidenceUrl = url;
                           isUploading = false;
@@ -1043,7 +1069,8 @@ class _AdminDashboardState extends ConsumerState<AdminDashboard> {
                 if (action == 'warn') {
                   await svc.warnUser(userId, reason: reasonCtrl.text, evidenceUrl: evidenceUrl);
                 } else if (action == 'temp_ban') {
-                  await svc.banUser(userId, 'temporary', reason: reasonCtrl.text, evidenceUrl: evidenceUrl);
+                  await svc.banUser(userId, 'temporary',
+                      reason: reasonCtrl.text, evidenceUrl: evidenceUrl, temporaryDuration: const Duration(hours: 24));
                 } else if (action == 'ban') {
                   await svc.banUser(userId, 'permanent', reason: reasonCtrl.text, evidenceUrl: evidenceUrl);
                 }

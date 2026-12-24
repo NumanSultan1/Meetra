@@ -3,11 +3,16 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
 class MeteredService {
-  // Metered.ca Subdomain (e.g. meetra.metered.ca -> 'meetra')
-  static const String appSubdomain = 'meetra';
-  
-  // Replace with your actual Metered API Key from the dashboard
-  static const String apiKey = '2xO34GkQgMU_S2w2wG5avBtpbWhnygaXFtq_KXEK0ijtyXWb';
+  // Metered.ca subdomain (e.g. meetra.metered.ca -> 'meetra').
+  static const String appSubdomain = String.fromEnvironment(
+    'METERED_SUBDOMAIN',
+    defaultValue: 'meetra',
+  );
+
+  /// Metered API key. Never commit this value: pass it at build time with
+  /// `--dart-define=METERED_API_KEY=...` (see README / docs/SECURITY.md).
+  /// When it is missing the app falls back to free Google STUN servers.
+  static const String apiKey = String.fromEnvironment('METERED_API_KEY');
 
   // Default fallback ICE Servers (Google STUN) if the API call fails or key is default
   static const List<Map<String, dynamic>> defaultIceServers = [
@@ -21,7 +26,7 @@ class MeteredService {
 
   /// Fetches dynamic, time-limited TURN/STUN credentials from Metered.ca
   static Future<List<Map<String, dynamic>>> fetchIceServers() async {
-    if (apiKey == 'YOUR_METERED_API_KEY') {
+    if (apiKey.isEmpty) {
       debugPrint('MeteredService: API Key not set. Using default STUN servers.');
       return defaultIceServers;
     }
@@ -54,7 +59,7 @@ class MeteredService {
           return mapped;
         }).toList();
       } else {
-        debugPrint('MeteredService: Failed to fetch credentials (HTTP ${response.statusCode}). Response: ${response.body}');
+        debugPrint('MeteredService: Failed to fetch credentials (HTTP ${response.statusCode}).');
       }
     } catch (e) {
       debugPrint('MeteredService: Error fetching TURN credentials: $e');

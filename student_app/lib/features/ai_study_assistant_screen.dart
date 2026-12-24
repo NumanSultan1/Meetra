@@ -2,7 +2,6 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import '../core/theme.dart';
-import '../core/secrets.dart';
 
 class AIStudyAssistantScreen extends StatefulWidget {
   const AIStudyAssistantScreen({super.key});
@@ -16,10 +15,14 @@ class ChatMessage {
   final bool isUser;
   final DateTime timestamp;
 
+  /// Error/info bubbles are shown to the user but never sent to Gemini.
+  final bool isError;
+
   ChatMessage({
     required this.text,
     required this.isUser,
     required this.timestamp,
+    this.isError = false,
   });
 }
 
@@ -31,12 +34,14 @@ class _AIStudyAssistantScreenState extends State<AIStudyAssistantScreen> {
   bool _isLoading = false;
   String _customApiKey = '';
 
-  // Get active Gemini API key (user custom key takes highest priority, then environment variable, then default)
+  // Gemini model, overridable at build time (gemini-1.5-* models were retired).
+  static const String _model = String.fromEnvironment('GEMINI_MODEL', defaultValue: 'gemini-2.5-flash');
+
+  // Active Gemini API key: the user's own key first, then a build-time key
+  // passed with --dart-define=GEMINI_API_KEY=... (never committed).
   String get _apiKey {
     if (_customApiKey.isNotEmpty) return _customApiKey;
-    const envKey = String.fromEnvironment('GEMINI_API_KEY');
-    if (envKey.isNotEmpty) return envKey;
-    return defaultGeminiApiKey;
+    return const String.fromEnvironment('GEMINI_API_KEY');
   }
 
   // Pre-defined study prompt suggestions
@@ -113,9 +118,10 @@ class _AIStudyAssistantScreenState extends State<AIStudyAssistantScreen> {
         _isLoading = false;
         _messages.add(
           ChatMessage(
-            text: "Error: No API key found. Please input your Gemini API key in the settings panel at the top of the screen to start chatting.",
+            text: "No API key yet. Tap the key icon at the top to add your Gemini API key and start chatting.",
             isUser: false,
             timestamp: DateTime.now(),
+            isError: true,
           ),
         );
       });
@@ -125,7 +131,7 @@ class _AIStudyAssistantScreenState extends State<AIStudyAssistantScreen> {
 
     try {
       // Build Google Gemini request payload containing the conversation history
-      final history = _messages.skip(1).map((msg) {
+      final history = _messages.skip(1).where((m) => !m.isError).map((msg) {
         return {
           'role': msg.isUser ? 'user' : 'model',
           'parts': [{'text': msg.text}],
@@ -133,9 +139,11 @@ class _AIStudyAssistantScreenState extends State<AIStudyAssistantScreen> {
       }).toList();
 
       final response = await http.post(
-        Uri.parse('https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=$_apiKey'),
+        Uri.parse('https://generativelanguage.googleapis.com/v1beta/models/$_model:generateContent'),
         headers: {
           'content-type': 'application/json',
+          // Header instead of ?key= so the key never ends up in URL logs.
+          'x-goog-api-key': _apiKey,
         },
         body: jsonEncode({
           'contents': history,
@@ -143,49 +151,61 @@ class _AIStudyAssistantScreenState extends State<AIStudyAssistantScreen> {
             'parts': [{'text': 'You are an intelligent, friendly, and expert AI Study Assistant. Help the student understand academic topics, write study guides, explain code, and structure their study time efficiently.'}]
           }
         }),
-      );
+      ).timeout(const Duration(seconds: 60));
 
+      if (!mounted) return;
       if (response.statusCode == 200) {
         final data = jsonDecode(response.body);
-        final replyText = data['candidates'][0]['content']['parts'][0]['text'] as String;
+        final parts = (data['candidates']?[0]?['content']?['parts'] as List?) ?? const [];
+        final replyText = parts
+            .map((p) => (p is Map ? p['text'] : null) as String?)
+            .whereType<String>()
+            .join('\n')
+            .trim();
 
         setState(() {
           _messages.add(
             ChatMessage(
-              text: replyText,
+              text: replyText.isEmpty ? "I couldn't come up with an answer to that. Try rephrasing?" : replyText,
               isUser: false,
               timestamp: DateTime.now(),
+              isError: replyText.isEmpty,
             ),
           );
         });
       } else {
-        final errData = jsonDecode(response.body);
-        final errMsg = errData['error']?['message'] ?? 'Unknown API error';
+        String errMsg = 'Unknown API error';
+        try {
+          errMsg = (jsonDecode(response.body)['error']?['message'] as String?) ?? errMsg;
+        } catch (_) {}
         setState(() {
           _messages.add(
             ChatMessage(
               text: "API Error (${response.statusCode}): $errMsg",
               isUser: false,
               timestamp: DateTime.now(),
+              isError: true,
             ),
           );
         });
       }
     } catch (e) {
+      if (!mounted) return;
       setState(() {
         _messages.add(
           ChatMessage(
             text: "Failed to connect to Gemini. Please check your internet connection.",
             isUser: false,
             timestamp: DateTime.now(),
+            isError: true,
           ),
         );
       });
     } finally {
-      setState(() {
-        _isLoading = false;
-      });
-      _scrollToBottom();
+      if (mounted) {
+        setState(() => _isLoading = false);
+        _scrollToBottom();
+      }
     }
   }
 
@@ -193,8 +213,8 @@ class _AIStudyAssistantScreenState extends State<AIStudyAssistantScreen> {
     _apiKeyController.text = _customApiKey;
     showDialog(
       context: context,
-      builder: (context) => PremiumDialog(
-        title: 'Gemini API Key Settings',
+      builder: (dialogContext) => PremiumDialog(
+        title: 'Gemini API key',
         icon: Icons.key,
         content: Column(
           mainAxisSize: MainAxisSize.min,
@@ -208,10 +228,9 @@ class _AIStudyAssistantScreenState extends State<AIStudyAssistantScreen> {
             TextField(
               controller: _apiKeyController,
               decoration: const InputDecoration(
-                labelText: 'API Key',
-                hintText: 'AIzaSy...',
-                border: OutlineInputBorder(),
-                prefixIcon: Icon(Icons.vpn_key),
+                labelText: 'API key',
+                hintText: 'AIza…',
+                prefixIcon: Icon(Icons.vpn_key_rounded),
               ),
               obscureText: true,
             ),
@@ -236,18 +255,17 @@ class _AIStudyAssistantScreenState extends State<AIStudyAssistantScreen> {
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('Cancel', style: TextStyle(color: Colors.grey)),
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('Cancel', style: TextStyle(color: AppTheme.textMuted)),
           ),
+          const SizedBox(width: 8),
           ElevatedButton(
             onPressed: () {
               setState(() {
                 _customApiKey = _apiKeyController.text.trim();
               });
-              Navigator.pop(context);
-              ScaffoldMessenger.of(context).showSnackBar(
-                const SnackBar(content: Text('API Key updated successfully.')),
-              );
+              Navigator.pop(dialogContext);
+              showMeetraSnack(context, 'API key saved for this session.', type: SnackType.success);
             },
             child: const Text('Save'),
           ),
@@ -258,247 +276,295 @@ class _AIStudyAssistantScreenState extends State<AIStudyAssistantScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
     final keyActive = _apiKey.isNotEmpty;
+    final text = Theme.of(context).textTheme;
 
-    return RadialBackground(
-      child: Column(
-        children: [
-          // Banner for API Key status
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-            color: keyActive ? Colors.green.withValues(alpha: 0.1) : Colors.amber.withValues(alpha: 0.1),
+    return Column(
+      children: [
+        // Connection status pill
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
+          child: GlassCard(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+            borderRadius: 18,
             child: Row(
               children: [
-                Icon(
-                  keyActive ? Icons.check_circle_outline : Icons.warning_amber_outlined,
-                  color: keyActive ? Colors.green : Colors.amber,
-                  size: 20,
+                AnimatedContainer(
+                  duration: AppTheme.medium,
+                  width: 10,
+                  height: 10,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: keyActive ? AppTheme.success : AppTheme.warning,
+                    boxShadow: [
+                      BoxShadow(
+                        color: (keyActive ? AppTheme.success : AppTheme.warning).withValues(alpha: 0.7),
+                        blurRadius: 8,
+                      ),
+                    ],
+                  ),
                 ),
-                const SizedBox(width: 8),
+                const SizedBox(width: 10),
                 Expanded(
                   child: Text(
-                    keyActive
-                        ? 'Gemini API connection active'
-                        : 'API Key missing. Click Settings to add it.',
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w500,
-                      color: keyActive ? Colors.green : Colors.amber,
+                    keyActive ? 'Gemini is ready to help' : 'Add a Gemini API key to start',
+                    style: text.bodySmall?.copyWith(fontWeight: FontWeight.w600),
+                  ),
+                ),
+                GlassIconButton(
+                  icon: Icons.key_rounded,
+                  size: 36,
+                  tooltip: 'API key settings',
+                  onPressed: _showApiKeyDialog,
+                ),
+              ],
+            ),
+          ),
+        ),
+
+        // Messages
+        Expanded(
+          child: ListView.builder(
+            controller: _scrollController,
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+            itemCount: _messages.length,
+            itemBuilder: (context, index) => FadeSlideIn(
+              key: ValueKey(_messages[index].timestamp.microsecondsSinceEpoch ^ index),
+              beginOffset: Offset(_messages[index].isUser ? 24 : -24, 8),
+              child: _buildMessageBubble(_messages[index]),
+            ),
+          ),
+        ),
+
+        // Starter prompts (only before the first question)
+        AnimatedSize(
+          duration: AppTheme.medium,
+          curve: Curves.easeOutCubic,
+          child: (_messages.length == 1 && !_isLoading)
+              ? SizedBox(
+                  height: 112,
+                  child: ListView.builder(
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    scrollDirection: Axis.horizontal,
+                    itemCount: _suggestions.length,
+                    itemBuilder: (context, index) {
+                      final suggestion = _suggestions[index];
+                      return FadeSlideIn.staggered(
+                        index: index,
+                        child: Container(
+                          width: 176,
+                          margin: const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
+                          child: GlassCard(
+                            padding: const EdgeInsets.all(12),
+                            borderRadius: 18,
+                            onTap: () => _sendMessage(suggestion['prompt']!),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                Row(
+                                  children: [
+                                    const Icon(Icons.bolt_rounded, size: 16, color: AppTheme.secondaryTeal),
+                                    const SizedBox(width: 4),
+                                    Expanded(
+                                      child: Text(
+                                        suggestion['title']!,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w800),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 6),
+                                Text(
+                                  suggestion['prompt']!,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(fontSize: 11, color: AppTheme.textMuted),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                )
+              : const SizedBox(width: double.infinity),
+        ),
+
+        // Typing indicator
+        AnimatedSwitcher(
+          duration: AppTheme.fast,
+          child: _isLoading
+              ? const Padding(
+                  key: ValueKey('typing'),
+                  padding: EdgeInsets.fromLTRB(20, 2, 20, 6),
+                  child: Align(alignment: Alignment.centerLeft, child: _TypingBubble()),
+                )
+              : const SizedBox.shrink(key: ValueKey('idle')),
+        ),
+
+        // Input bar
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 4, 12, 10),
+          child: GlassCard(
+            padding: const EdgeInsets.fromLTRB(16, 4, 6, 4),
+            borderRadius: 28,
+            child: Row(
+              children: [
+                const Icon(Icons.auto_awesome, size: 18, color: AppTheme.secondaryTeal),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: TextField(
+                    controller: _messageController,
+                    textInputAction: TextInputAction.send,
+                    minLines: 1,
+                    maxLines: 4,
+                    onSubmitted: _sendMessage,
+                    decoration: const InputDecoration(
+                      hintText: 'Ask a study question…',
+                      filled: false,
+                      border: InputBorder.none,
+                      enabledBorder: InputBorder.none,
+                      focusedBorder: InputBorder.none,
                     ),
                   ),
                 ),
-                TextButton.icon(
-                  onPressed: _showApiKeyDialog,
-                  icon: const Icon(Icons.settings, size: 16),
-                  label: const Text('Settings', style: TextStyle(fontSize: 12)),
-                  style: TextButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(horizontal: 8),
-                    minimumSize: Size.zero,
+                PressableScale(
+                  pressedScale: 0.85,
+                  onTap: _isLoading ? null : () => _sendMessage(_messageController.text),
+                  child: Container(
+                    width: 44,
+                    height: 44,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      gradient: AppTheme.brandGradient,
+                      boxShadow: [
+                        BoxShadow(color: AppTheme.primaryBlue.withValues(alpha: 0.5), blurRadius: 14),
+                      ],
+                    ),
+                    child: const Icon(Icons.arrow_upward_rounded, color: Colors.white, size: 22),
                   ),
                 ),
               ],
             ),
           ),
+        ),
+      ],
+    );
+  }
 
-          // Messages View
-          Expanded(
-            child: _messages.isEmpty
-                ? const Center(child: CircularProgressIndicator())
-                : ListView.builder(
-                    controller: _scrollController,
-                    padding: const EdgeInsets.all(16),
-                    itemCount: _messages.length,
-                    itemBuilder: (context, index) {
-                      final message = _messages[index];
-                      return _buildMessageBubble(message);
-                    },
-                  ),
-          ),
-
-          // Suggestion Cards (only show if conversation is at initial welcome message)
-          if (_messages.length == 1 && !_isLoading)
-            SizedBox(
-              height: 100,
-              child: ListView.builder(
-                padding: const EdgeInsets.symmetric(horizontal: 12),
-                scrollDirection: Axis.horizontal,
-                itemCount: _suggestions.length,
-                itemBuilder: (context, index) {
-                  final suggestion = _suggestions[index];
-                  return Container(
-                    width: 160,
-                    margin: const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
-                    child: InkWell(
-                      onTap: () => _sendMessage(suggestion['prompt']!),
-                      borderRadius: BorderRadius.circular(16),
-                      child: GlassCard(
-                        padding: const EdgeInsets.all(12),
-                        borderRadius: 16,
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            Text(
-                              suggestion['title']!,
-                              style: const TextStyle(
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.bold,
-                                  color: AppTheme.primaryBlue),
-                            ),
-                            const SizedBox(height: 4),
-                            Text(
-                              suggestion['prompt']!,
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                fontSize: 10,
-                                color: Colors.white54,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  );
-                },
-              ),
+  Widget _buildMessageBubble(ChatMessage message) {
+    final isUser = message.isUser;
+    return Align(
+      alignment: isUser ? Alignment.centerRight : Alignment.centerLeft,
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.end,
+        children: [
+          if (!isUser) ...[
+            GlowIconBadge(
+              icon: message.isError ? Icons.info_outline_rounded : Icons.auto_awesome,
+              size: 30,
+              gradient: message.isError ? AppTheme.warmGradient : AppTheme.brandGradient,
             ),
-
-          // Typing Indicator
-          if (_isLoading)
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 24.0, vertical: 8.0),
-              child: Row(
+            const SizedBox(width: 8),
+          ],
+          Flexible(
+            child: Container(
+              margin: const EdgeInsets.symmetric(vertical: 6.0),
+              constraints: BoxConstraints(maxWidth: MediaQuery.of(context).size.width * 0.74),
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+              decoration: BoxDecoration(
+                gradient: isUser ? AppTheme.brandGradient : null,
+                color: isUser
+                    ? null
+                    : (message.isError
+                        ? AppTheme.warning.withValues(alpha: 0.12)
+                        : Colors.white.withValues(alpha: 0.08)),
+                border: isUser ? null : Border.all(color: Colors.white.withValues(alpha: 0.1)),
+                borderRadius: BorderRadius.only(
+                  topLeft: const Radius.circular(20),
+                  topRight: const Radius.circular(20),
+                  bottomLeft: Radius.circular(isUser ? 20 : 6),
+                  bottomRight: Radius.circular(isUser ? 6 : 20),
+                ),
+                boxShadow: isUser
+                    ? [BoxShadow(color: AppTheme.primaryBlue.withValues(alpha: 0.35), blurRadius: 16, spreadRadius: -4)]
+                    : null,
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-                    decoration: BoxDecoration(
-                      color: isDark ? const Color(0xFF1E293B) : Colors.white,
-                      borderRadius: BorderRadius.circular(16),
-                    ),
-                    child: const Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text(
-                          'Gemini is thinking',
-                          style: TextStyle(fontSize: 12, color: Colors.white60),
-                        ),
-                        SizedBox(width: 8),
-                        SizedBox(
-                          width: 12,
-                          height: 12,
-                          child: CircularProgressIndicator(strokeWidth: 1.5, color: AppTheme.primaryBlue),
-                        ),
-                      ],
-                    ),
+                  SelectableText(
+                    message.text,
+                    style: const TextStyle(color: Colors.white, fontSize: 14.5, height: 1.4),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    TimeOfDay.fromDateTime(message.timestamp).format(context),
+                    style: TextStyle(fontSize: 10, color: Colors.white.withValues(alpha: 0.6)),
                   ),
                 ],
               ),
-            ),
-
-          // Input Bar
-          Padding(
-            padding: const EdgeInsets.all(12.0),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Container(
-                    decoration: BoxDecoration(
-                      color: isDark ? const Color(0xFF1E293B).withValues(alpha: 0.8) : Colors.white,
-                      borderRadius: BorderRadius.circular(24),
-                      border: Border.all(
-                        color: (isDark ? Colors.white : Colors.black).withValues(alpha: 0.08),
-                      ),
-                    ),
-                    padding: const EdgeInsets.symmetric(horizontal: 16),
-                    child: TextField(
-                      controller: _messageController,
-                      textInputAction: TextInputAction.send,
-                      onSubmitted: _sendMessage,
-                      decoration: const InputDecoration(
-                        hintText: 'Ask a study question...',
-                        border: InputBorder.none,
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                CircleAvatar(
-                  backgroundColor: AppTheme.primaryBlue,
-                  radius: 22,
-                  child: IconButton(
-                    icon: const Icon(Icons.send, color: Colors.white, size: 18),
-                    onPressed: () => _sendMessage(_messageController.text),
-                  ),
-                ),
-              ],
             ),
           ),
         ],
       ),
     );
   }
+}
 
-  Widget _buildMessageBubble(ChatMessage message) {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
+/// Three bouncing dots inside a glass bubble.
+class _TypingBubble extends StatefulWidget {
+  const _TypingBubble();
 
-    return Align(
-      alignment: message.isUser ? Alignment.centerRight : Alignment.centerLeft,
-      child: Container(
-        margin: const EdgeInsets.symmetric(vertical: 6.0),
-        constraints: BoxConstraints(
-          maxWidth: MediaQuery.of(context).size.width * 0.75,
-        ),
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-        decoration: BoxDecoration(
-          gradient: message.isUser
-              ? const LinearGradient(
-                  colors: [AppTheme.primaryBlue, Color(0xFF0EA5E9)],
-                  begin: Alignment.topLeft,
-                  end: Alignment.bottomRight,
-                )
-              : null,
-          color: message.isUser
-              ? null
-              : (isDark ? const Color(0xFF1E293B) : Colors.white),
-          borderRadius: BorderRadius.only(
-            topLeft: const Radius.circular(20),
-            topRight: const Radius.circular(20),
-            bottomLeft: message.isUser ? const Radius.circular(20) : Radius.zero,
-            bottomRight: message.isUser ? Radius.zero : const Radius.circular(20),
-          ),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withValues(alpha: isDark ? 0.2 : 0.04),
-              blurRadius: 8,
-              offset: const Offset(0, 2),
-            ),
-          ],
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              message.text,
-              style: TextStyle(
-                color: message.isUser ? Colors.white : (isDark ? Colors.white : Colors.black87),
-                fontSize: 14,
-                height: 1.4,
+  @override
+  State<_TypingBubble> createState() => _TypingBubbleState();
+}
+
+class _TypingBubbleState extends State<_TypingBubble> with SingleTickerProviderStateMixin {
+  late final AnimationController _c =
+      AnimationController(vsync: this, duration: const Duration(milliseconds: 1100))..repeat();
+
+  @override
+  void dispose() {
+    _c.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+      decoration: BoxDecoration(
+        color: Colors.white.withValues(alpha: 0.08),
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: Colors.white.withValues(alpha: 0.1)),
+      ),
+      child: AnimatedBuilder(
+        animation: _c,
+        builder: (context, _) => Row(
+          mainAxisSize: MainAxisSize.min,
+          children: List.generate(3, (i) {
+            final phase = (_c.value - i * 0.15) % 1.0;
+            double lift = 0;
+            if (phase < 0.4) {
+              lift = (1 - (phase - 0.2).abs() / 0.2).clamp(0.0, 1.0);
+            }
+            return Container(
+              margin: const EdgeInsets.symmetric(horizontal: 3),
+              transform: Matrix4.translationValues(0, -6 * lift, 0),
+              width: 8,
+              height: 8,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: Color.lerp(AppTheme.textMuted, AppTheme.secondaryTeal, lift),
               ),
-            ),
-            const SizedBox(height: 4),
-            Align(
-              alignment: Alignment.bottomRight,
-              child: Text(
-                "${message.timestamp.hour.toString().padLeft(2, '0')}:${message.timestamp.minute.toString().padLeft(2, '0')}",
-                style: TextStyle(
-                  color: message.isUser ? Colors.white60 : Colors.grey.shade500,
-                  fontSize: 10,
-                ),
-              ),
-            ),
-          ],
+            );
+          }),
         ),
       ),
     );
